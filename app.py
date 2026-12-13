@@ -1373,29 +1373,68 @@ def _gt_search_unlisted(q):
         raise RuntimeError(f"No CoinGecko or GeckoTerminal token matches “{q}”.")
     return _unlisted_detail(best[1], best[2], best[3])
 
+def _is_cg_rate_limited(e):
+    return (isinstance(e, urllib.error.HTTPError) and e.code == 429) \
+        or "rate-limiting" in str(e) or "rate limiting" in str(e)
+
+def _cg_warm_background(raw):
+    """After a foreground 429 fallback, warm the CoinGecko detail in
+    the background (low bucket priority) so the next click is listed
+    + complete instead of repeating the cold 429."""
+    def run():
+        _cg_set_background(True)
+        try:
+            _resolve_coin(raw)
+        except Exception:
+            pass
+    threading.Thread(target=run, daemon=True,
+                     name="longtail-cg-warm").start()
+
+def _gt_fallback(q):
+    if MINT_RE.match(q):
+        return _unlisted_detail(q, "solana", "solana")
+    if EVM_RE.match(q):
+        last = None
+        for plat, net in (("ethereum", "eth"), ("binance-smart-chain", "bsc"),
+                          ("base", "base"), ("polygon-pos", "polygon_pos"),
+                          ("arbitrum-one", "arbitrum")):
+            try:
+                return _unlisted_detail(q, net, plat)
+            except Exception as e:
+                last = e
+        raise RuntimeError(
+            f"No CoinGecko/GeckoTerminal token matches contract “{q}”.") from last
+    return _gt_search_unlisted(q)
+
 def analyze(raw):
     q = (raw or "").strip().lstrip("$")
     try:
         d = _resolve_coin(raw)
-    except Exception:
-        # Usefulness: unlisted tokens still get a full due-diligence
-        # run (GeckoTerminal + MCP + GoPlus + RPC), labelled unlisted.
-        if MINT_RE.match(q):
-            d = _unlisted_detail(q, "solana", "solana")
-        elif EVM_RE.match(q):
-            last = None; d = None
-            for plat, net in (("ethereum", "eth"), ("binance-smart-chain", "bsc"),
-                              ("base", "base"), ("polygon-pos", "polygon_pos"),
-                              ("arbitrum-one", "arbitrum")):
-                try:
-                    d = _unlisted_detail(q, net, plat); break
-                except Exception as e:
-                    last = e
-            if d is None:
-                raise RuntimeError(
-                    f"No CoinGecko/GeckoTerminal token matches contract “{q}”.") from last
+    except Exception as resolve_err:
+        # Cold foreground 429 (measured POPCAT): never an error page
+        # and never a false "not listed" claim. Serve the GeckoTerminal
+        # run immediately, label the rate limit honestly, warm the
+        # CoinGecko detail behind the scenes for the next click. Only
+        # if GeckoTerminal also fails do we wait out a bounded slice
+        # of the cooldown and retry CoinGecko exactly once.
+        rate_limited = _is_cg_rate_limited(resolve_err)
+        try:
+            d = _gt_fallback(q)
+        except Exception:
+            if not rate_limited or _cg_is_background():
+                raise
+            wait = min(max(cg_cooldown_remaining(), 5.0), 35.0)
+            time.sleep(wait)
+            d = _resolve_coin(raw)  # one bounded retry, then honest error
         else:
-            d = _gt_search_unlisted(q)
+            if rate_limited:
+                d = dict(d)
+                d["_cg_rate_limited"] = True
+                alias = ALIASES.get(q.lower())
+                if alias:  # known listed coin (e.g. POPCAT): keep its
+                    d["id"] = alias  # real CoinGecko id/link, not unlisted
+                    d["_listed"] = True
+                _cg_warm_background(raw)
     coin_id = d["id"]
     md = d["market_data"]
     market = {
@@ -1522,7 +1561,7 @@ def analyze(raw):
                 ("gt_score", "is_honeypot", "holders_count", "top10_share_pct")},
         "external_security": external})
     cg_url = (f"https://www.geckoterminal.com/{network}/tokens/{mint}"
-              if unlisted and mint else
+              if unlisted and mint and not d.get("_listed") else
               f"https://www.coingecko.com/en/coins/{coin_id}")
     seg = []  # (text, url|None) — every figure links to its source
     seg.append((f"{d['name']} ({d['symbol'].upper()}) trades at ", None))
@@ -1532,7 +1571,11 @@ def analyze(raw):
     seg.append((f"${market['market_cap']:,.0f}", cg_url))
     seg.append((" market cap and ", None))
     seg.append((f"${market['volume_24h']:,.0f}", cg_url))
-    seg.append((" of 24h volume — " + ("GeckoTerminal figures (not listed on CoinGecko). "
+    seg.append((" of 24h volume — " + (
+                "GeckoTerminal figures (CoinGecko rate-limited this run; "
+                "CoinGecko legs refresh in the background). "
+                if d.get("_cg_rate_limited") else
+                "GeckoTerminal figures (not listed on CoinGecko). "
                 if unlisted else "all CoinGecko live figures. "), None))
     if onchain:
         seg.append((f"On Solana, mint {mint[:6]}…{mint[-6:]} has supply ", None))
@@ -1657,7 +1700,8 @@ def analyze(raw):
         "liquidity": liquidity, "liquidity_error": liquidity_error,
         "depth": depth, "mcp": mcp, "mcp_error": mcp_error,
         "external_security": external, "external_error": external_error,
-        "listed_on_coingecko": not unlisted,
+        "listed_on_coingecko": bool(d.get("_listed")) or not unlisted,
+        "coingecko_rate_limited": bool(d.get("_cg_rate_limited")),
         "llm": {"status": llm_status(), "reasoning": reasoning,
                 "error": reasoning_error},
         "megafilter": mega, "megafilter_error": mega_error,

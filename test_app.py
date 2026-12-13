@@ -804,6 +804,40 @@ class FiveFixes(unittest.TestCase):
         self.assertFalse(x["listed_on_coingecko"])
         self.assertIn("not listed on CoinGecko",x["memo"])
         self.assertNotIn("chart_30d",x["completeness"]["missing"])
+    def test_popcat_cold_429_foreground_fallback_honest(self):
+        # Cold POPCAT foreground hit CoinGecko 429: must not error and
+        # must not falsely claim "not listed" — GeckoTerminal run now,
+        # rate limit labelled, real CoinGecko id kept, cache warmed.
+        unlisted={"id":"unlisted-solana-abc","name":"Popcat","symbol":"POPCAT",
+         "categories":[],"image":{"large":""},"platforms":{"solana":"DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"},
+         "market_cap_rank":None,"_unlisted":True,
+         "market_data":{"current_price":{"usd":0.5},"market_cap":{"usd":500_000_000},
+          "fully_diluted_valuation":{"usd":500_000_000},"total_volume":{"usd":10_000_000},
+          "price_change_percentage_24h":None,"price_change_percentage_7d":None,
+          "ath":{},"circulating_supply":None,"total_supply":None,
+          "sparkline_7d":{"price":[]}}}
+        with patch.object(app,"_resolve_coin",
+                          side_effect=RuntimeError("CoinGecko is rate-limiting right now")),\
+             patch.object(app,"_gt_search_unlisted",return_value=dict(unlisted)),\
+             patch.object(app,"_cg_warm_background") as warm,\
+             patch.object(app,"solana_onchain",return_value=ONCHAIN):
+            x=app.analyze("POPCAT")
+        self.assertTrue(x["listed_on_coingecko"])
+        self.assertTrue(x["coingecko_rate_limited"])
+        self.assertEqual(x["coin"]["id"],"popcat")
+        self.assertIn("rate-limited",x["memo"])
+        self.assertNotIn("not listed on CoinGecko",x["memo"])
+        warm.assert_called_once()
+    def test_cold_429_gt_also_down_waits_and_retries_once(self):
+        with patch.object(app,"_resolve_coin",
+                          side_effect=[RuntimeError("CoinGecko is rate-limiting right now"),COIN]) as resolve,\
+             patch.object(app,"_gt_search_unlisted",side_effect=RuntimeError("gt down")),\
+             patch.object(app,"cg",return_value=[]),\
+             patch.object(app,"solana_onchain",return_value=ONCHAIN),\
+             patch.object(app.time,"sleep",lambda s:None):
+            x=app.analyze("POPCAT")
+        self.assertEqual(resolve.call_count,2)
+        self.assertEqual(x["coin"]["id"],"bonk")
     def test_analyze_has_external_and_llm_fields(self):
         with patch.object(app,"cg",side_effect=[COIN,[]]),\
              patch.object(app,"solana_onchain",return_value=ONCHAIN):
