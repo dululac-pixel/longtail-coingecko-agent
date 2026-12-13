@@ -58,17 +58,56 @@ def _open(req, timeout=20):
     # locally it is a no-op. Never print headers (key stays secret).
     return urllib.request.build_opener(urllib.request.ProxyHandler()).open(req, timeout=timeout)
 
-# CoinGecko free tier rate-limits hard (429), especially from shared
-# hosting IPs. Defences: 10-minute in-memory cache per path, requests
-# serialised with pacing, bounded retry honouring Retry-After, and
-# stale cache served instead of an error when upstream is limited.
+# CoinGecko rate-limits hard (429), especially from shared hosting
+# IPs. Official limits (docs.coingecko.com/docs/errors-and-rate-limits
+# + keyless public API page): Demo key 100 calls/min; keyless access
+# is IP-shared at roughly 5 calls/min. A fixed 2s pace (30/min) is
+# therefore fine with a Demo key but bursts straight through the
+# keyless limit — that is what put JUP into ERROR on the 23:29 scan.
+# Defences, in order: per-path cache (static legs cached far longer
+# than the scan interval), serialised pacing matched to the plan,
+# ONE bounded retry only when Retry-After is short (every request,
+# including 429s, counts toward the per-minute limit, so blind
+# retries burn the budget), a global cooldown circuit-breaker after
+# a 429 (serve stale / fail fast instead of hammering), and stale
+# cache served instead of an error whenever we have one.
 _CACHE = {}
 _CACHE_TTL = float(os.getenv("CG_CACHE_TTL", "600"))
 _CG_LOCK = threading.Lock()
 _last_cg_call = [0.0]
+_cg_cooldown_until = [0.0]
+
+def cg_min_interval(key=None, plan=None):
+    """Seconds between CoinGecko calls, matched to the plan's limit:
+    keyless ~5/min shared IP -> 13s; Demo key 100/min -> 2s (30/min,
+    well under); paid -> 0.5s. CG_MIN_INTERVAL_SECONDS overrides."""
+    override = os.getenv("CG_MIN_INTERVAL_SECONDS", "") \
+        if key is None and plan is None else ""
+    if override:
+        try:
+            return max(0.0, float(override))
+        except ValueError:
+            pass
+    key = KEY if key is None else key
+    plan = PLAN if plan is None else plan
+    if (plan or "").strip().lower() in PAID_PLANS and key:
+        return 0.5
+    return 2.0 if key else 13.0
+
+def cg_cooldown_remaining():
+    """Seconds left in the post-429 cooldown (0 = calls allowed)."""
+    return max(0.0, _cg_cooldown_until[0] - time.time())
+
+def _retry_after(e):
+    try:
+        return float(e.headers.get("Retry-After"))
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 def cg(path, ttl=None):
     ttl = _CACHE_TTL if ttl is None else ttl
+    if path.startswith("/coins/categories/list"):
+        ttl = max(ttl, 86400)  # category mapping is near-static
     now = time.time()
     hit = _CACHE.get(path)
     if hit and now - hit[0] < ttl:
@@ -77,12 +116,19 @@ def cg(path, ttl=None):
         hit = _CACHE.get(path)
         if hit and time.time() - hit[0] < ttl:
             return hit[1]
+        cool = cg_cooldown_remaining()
+        if cool > 0:  # circuit breaker: never hammer through a 429
+            if hit:
+                return hit[1]
+            raise RuntimeError("CoinGecko is rate-limiting right now — "
+                               f"retry in about {int(cool) + 1}s "
+                               "(cooldown, no call was made).")
         h = {"User-Agent": "LongTailAgent/1.0", "Accept": "application/json"}
         if KEY:
             h[CG_HEADER] = KEY
         last = None
-        for attempt in range(3):
-            wait = 2.0 - (time.time() - _last_cg_call[0])
+        for attempt in range(2):  # at most one retry: 429s count too
+            wait = cg_min_interval() - (time.time() - _last_cg_call[0])
             if wait > 0:
                 time.sleep(wait)
             try:
@@ -90,16 +136,24 @@ def cg(path, ttl=None):
                 with _open(urllib.request.Request(CG + path, headers=h)) as r:
                     data = json.load(r)
                 _CACHE[path] = (time.time(), data)
+                _cg_cooldown_until[0] = 0.0
                 return data
             except urllib.error.HTTPError as e:
                 last = e
-                if e.code != 429 or attempt == 2:
+                if e.code != 429:
                     break
-                try:
-                    delay = min(float(e.headers.get("Retry-After") or 0), 30)
-                except (TypeError, ValueError):
-                    delay = 0
-                time.sleep(delay or (5 * (attempt + 1)))  # 5s, then 10s
+                delay = _retry_after(e)
+                if attempt == 0 and (delay is None or delay <= 20):
+                    # Short/absent Retry-After: wait one pacing slot
+                    # (or the server's delay) and retry exactly once.
+                    time.sleep(delay if delay is not None
+                               else cg_min_interval())
+                    continue
+                # Long Retry-After or second 429: open the breaker for
+                # the server's window (at least a minute) and stop.
+                _cg_cooldown_until[0] = time.time() + min(
+                    max(delay or 0, 65), 300)
+                break
             except Exception as e:
                 last = e
                 break
@@ -379,7 +433,8 @@ def _comparables(coin_id, cats):
         try:
             rows = cg("/coins/markets?vs_currency=usd&category="
                       + urllib.parse.quote(by_name[name])
-                      + "&order=market_cap_desc&per_page=6&page=1")
+                      + "&order=market_cap_desc&per_page=6&page=1",
+                      ttl=1800)
         except Exception:
             continue
         peers = [{"id": r["id"], "symbol": r["symbol"], "price_usd": r["current_price"],
@@ -394,7 +449,7 @@ def _chart_depth(coin_id):
     """30d history depth from CoinGecko market_chart: return, range,
     drawdown from the 30d high, and daily volatility. Cached 30 min
     (ttl) so the autonomous scan does not add burst load."""
-    data = cg(f"/coins/{coin_id}/market_chart?vs_currency=usd&days=30", ttl=1800)
+    data = cg(f"/coins/{coin_id}/market_chart?vs_currency=usd&days=30", ttl=3600)
     prices = [float(v) for _, v in (data.get("prices") or []) if v]
     if len(prices) < 3:
         raise RuntimeError("CoinGecko market_chart returned too few points")
@@ -415,7 +470,7 @@ def _ticker_depth(coin_id):
     """Exchange depth from CoinGecko tickers (CEX + DEX): deepest
     markets by reported volume, trust score, bid-ask spread, and how
     concentrated reported volume is in the top market. Cached 30 min."""
-    data = cg(f"/coins/{coin_id}/tickers?depth=false", ttl=1800)
+    data = cg(f"/coins/{coin_id}/tickers?depth=false", ttl=3600)
     rows = []
     for t in data.get("tickers") or []:
         vol = float((t.get("converted_volume") or {}).get("usd") or 0)
@@ -932,51 +987,95 @@ def decide_action(result):
         return {"action": "WATCH_ONLY", "reason": "Watch-level flag present — monitor, do not chase."}
     return {"action": "NO_RED_FLAG", "reason": "No red flag from these checks. Still not a buy signal."}
 
+def _scan_entry(query, analyze_fn, previous):
+    """One token, honestly: a failed rescan never blanks the panel —
+    if the previous scan was good, that row stays, marked stale with
+    the failure attached, instead of being overwritten by ERROR."""
+    try:
+        r = analyze_fn(query)
+        decision = decide_action(r)
+        return {"query": query, "coin": r["coin"]["id"],
+                "symbol": r["coin"]["symbol"].upper(),
+                "price_usd": r["market"]["price_usd"],
+                "change_24h": r["market"]["change_24h"],
+                "verdict": r["verdict"],
+                "score": (r.get("score") or {}).get("score"), **decision,
+                "flags": [f["text"] for f in r["flags"]],
+                "memo": r["memo"], "scanned_at": _now_iso(),
+                "error": None, "stale": False}
+    except Exception as e:  # honest error, never fabricated
+        old = previous.get(query)
+        if old and old.get("verdict") not in (None, "ERROR"):
+            kept = dict(old)
+            kept.update({"stale": True, "error": str(e),
+                         "reason": f"Rescan failed honestly ({e}); "
+                                   f"showing last good scan from "
+                                   f"{old.get('scanned_at')}."})
+            return kept
+        return {"query": query, "coin": None, "symbol": query.upper(),
+                "price_usd": None, "change_24h": None, "verdict": "ERROR",
+                "action": "RETRY_NEXT_SCAN",
+                "reason": f"Scan failed honestly: {e}",
+                "flags": [], "memo": "", "scanned_at": _now_iso(),
+                "error": str(e), "stale": False}
+
 def agent_scan(watchlist=None, analyze_fn=None):
     """One autonomous pass over the watchlist. Sequential on purpose:
-    CoinGecko free tier + public RPCs punish bursts, so the agent
-    paces itself through the same cache/retry path as the web UI."""
+    CoinGecko keyless/demo limits + public RPCs punish bursts, so the
+    agent paces through the same cache/cooldown path as the web UI,
+    gaps tokens apart, and gives a token that hit a 429 ONE deferred
+    retry at the end of the pass — after the cooldown window — rather
+    than leaving it in ERROR until the next 30-minute scan."""
+    real = analyze_fn is None
     analyze_fn = analyze_fn or analyze
+    queries = list(watchlist or WATCHLIST)
     entries, alerts = [], []
     with _AGENT_LOCK:
         previous = {e["query"]: e for e in _AGENT["latest"]}
         _AGENT["scan_in_progress"] = True
-    for query in (watchlist or WATCHLIST):
-        with _AGENT_LOCK:
-            _AGENT["current_query"] = query
-        try:
-            r = analyze_fn(query)
-            decision = decide_action(r)
-            entry = {"query": query, "coin": r["coin"]["id"],
-                     "symbol": r["coin"]["symbol"].upper(),
-                     "price_usd": r["market"]["price_usd"],
-                     "change_24h": r["market"]["change_24h"],
-                     "verdict": r["verdict"], "score": (r.get("score") or {}).get("score"), **decision,
-                     "flags": [f["text"] for f in r["flags"]],
-                     "memo": r["memo"], "scanned_at": _now_iso(), "error": None}
-        except Exception as e:  # honest error entry, never fabricated
-            entry = {"query": query, "coin": None, "symbol": query.upper(),
-                     "price_usd": None, "change_24h": None, "verdict": "ERROR",
-                     "action": "RETRY_NEXT_SCAN",
-                     "reason": f"Scan failed honestly: {e}",
-                     "flags": [], "memo": "", "scanned_at": _now_iso(),
-                     "error": str(e)}
-        entries.append(entry)
+
+    def publish(entry):
         # Progressive publish: this token's fresh result replaces its
         # old row immediately (other rows keep their last result), so
         # the panel is never blank while a scan is still running —
         # including the very first scan after a deploy.
         with _AGENT_LOCK:
             merged = {e["query"]: e for e in _AGENT["latest"]}
-            merged[query] = entry
-            order = {q: i for i, q in enumerate(watchlist or WATCHLIST)}
+            merged[entry["query"]] = entry
+            order = {q: i for i, q in enumerate(queries)}
             _AGENT["latest"] = sorted(merged.values(),
                                       key=lambda e: order.get(e["query"], 99))
             _agent_persist_locked()
+
+    def run_pass(todo):
+        done = {}
+        for i, query in enumerate(todo):
+            with _AGENT_LOCK:
+                _AGENT["current_query"] = query
+            entry = _scan_entry(query, analyze_fn, previous)
+            done[query] = entry
+            publish(entry)
+            if real and i + 1 < len(todo):
+                gap = float(os.getenv("AGENT_TOKEN_GAP_SECONDS", "5"))
+                if gap > 0:
+                    time.sleep(gap)
+        return done
+
+    by_query = run_pass(queries)
+    failed = [q for q in queries if by_query[q].get("error")]
+    if failed:  # one deferred retry, after the 429 cooldown window
+        wait = min(cg_cooldown_remaining(),
+                   float(os.getenv("AGENT_RETRY_MAX_WAIT_SECONDS", "90")))
+        if wait > 0:
+            time.sleep(wait)
+        by_query.update(run_pass(failed))
+    entries = [by_query[q] for q in queries]
+    for entry in entries:
+        query = entry["query"]
         old = previous.get(query)
         if (old and old.get("score") is not None and entry.get("score") is not None
                 and abs(entry["score"]-old["score"]) >= 10
-                and old["verdict"] == entry["verdict"]):
+                and old["verdict"] == entry["verdict"] and not entry.get("stale")):
             alerts.append({"at": entry["scanned_at"], "query": query,
                            "from": f"score {old['score']}", "to": f"score {entry['score']}",
                            "action": entry["action"],
@@ -1015,6 +1114,8 @@ def agent_status():
                 "current_query": _AGENT["current_query"],
                 "restored_from_state": _AGENT["restored_from_state"],
                 "state_persisted": bool(AGENT_STATE_FILE),
+                "coingecko_cooldown_seconds": round(cg_cooldown_remaining(), 1),
+                "coingecko_min_interval_seconds": cg_min_interval(),
                 "latest": list(_AGENT["latest"]),
                 "alerts": list(_AGENT["alerts"]),
                 "stream": ws_status(),
@@ -1346,7 +1447,7 @@ td:first-child{text-align:left;font-weight:700}
 td .up{color:#1e7a00;font-weight:700}td .down{color:#c81e1e;font-weight:700}
 .note{color:#58667e;font-size:14px;line-height:1.6;overflow-wrap:anywhere}
 .attr{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px;color:#58667e;font-size:13px}
-.attr img{height:28px;width:auto;max-width:140px;vertical-align:middle;padding:2px 4px}
+.attr img{height:28px;width:auto;max-width:140px;object-fit:contain;flex:none;vertical-align:middle;padding:2px 4px}
 .attr .wm{font-weight:800;color:#0d1421}
 .memo a{font-weight:700;text-decoration:underline;text-underline-offset:2px}
 .src{color:#58667e;font-size:13px;line-height:1.7;overflow-wrap:anywhere}

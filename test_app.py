@@ -53,7 +53,7 @@ class T(unittest.TestCase):
 
 class CacheRetry(unittest.TestCase):
     def setUp(self):
-        app._CACHE.clear(); app._last_cg_call[0]=0
+        app._CACHE.clear(); app._last_cg_call[0]=0; app._cg_cooldown_until[0]=0
     def _resp(self, data):
         import io, json as j
         class R(io.BytesIO):
@@ -82,11 +82,40 @@ class CacheRetry(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"rate-limiting"):
                 app.cg("/w")
 
-if __name__=="__main__": unittest.main()
+    def test_pacing_matches_plan_limit(self):
+        # Keyless is IP-shared ~5/min: 2s pacing (30/min) burst through
+        # it and put JUP in ERROR. Demo key is 100/min.
+        self.assertGreaterEqual(app.cg_min_interval(key="", plan="demo"), 12)
+        self.assertEqual(app.cg_min_interval(key="k", plan="demo"), 2.0)
+        self.assertEqual(app.cg_min_interval(key="k", plan="analyst"), 0.5)
+    def test_429_cooldown_fails_fast_without_calling(self):
+        import urllib.error, time
+        app._cg_cooldown_until[0] = time.time() + 60
+        with patch.object(app, "_open") as o:
+            with self.assertRaisesRegex(RuntimeError, "cooldown"):
+                app.cg("/never-called")
+        o.assert_not_called()  # breaker: no upstream call at all
+    def test_429_cooldown_serves_stale_without_calling(self):
+        import time
+        app._CACHE["/stale"] = (time.time() - 99999, {"old": True})
+        app._cg_cooldown_until[0] = time.time() + 60
+        with patch.object(app, "_open") as o:
+            self.assertEqual(app.cg("/stale"), {"old": True})
+        o.assert_not_called()
+    def test_second_429_opens_cooldown(self):
+        import urllib.error
+        err = urllib.error.HTTPError("u", 429, "rate", {}, None)
+        with patch.object(app, "_open", side_effect=err) as o, \
+             patch.object(app.time, "sleep", lambda s: None):
+            with self.assertRaisesRegex(RuntimeError, "rate-limiting"):
+                app.cg("/twice")
+        self.assertEqual(o.call_count, 2)  # one retry max, 429s count
+        self.assertGreater(app.cg_cooldown_remaining(), 30)
+
 
 class ResolveAndPeers(unittest.TestCase):
     def _cg(self, calls):
-        def fake(path):
+        def fake(path, ttl=None):
             calls.append(path)
             if path.startswith("/coins/categories/list"):
                 return [{"category_id":"solana-meme-coins","name":"Solana Meme"},
@@ -209,6 +238,27 @@ class AutonomousAgent(unittest.TestCase):
         self.assertEqual(snap["latest"][0]["verdict"],"ERROR")
         self.assertEqual(snap["latest"][0]["action"],"RETRY_NEXT_SCAN")
         self.assertIn("rate-limiting",snap["latest"][0]["error"])
+
+    def test_agent_deferred_retry_recovers_429_token(self):
+        calls = {"n": 0}
+        def flaky(q):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("CoinGecko is rate-limiting right now")
+            return self._result("WATCH")
+        snap = app.agent_scan(["JUP"], analyze_fn=flaky)
+        self.assertEqual(calls["n"], 2)  # one deferred retry in-pass
+        self.assertEqual(snap["latest"][0]["verdict"], "WATCH")
+        self.assertIsNone(snap["latest"][0]["error"])
+    def test_agent_failed_rescan_keeps_last_good_row(self):
+        app.agent_scan(["BONK"], analyze_fn=lambda q: self._result("WATCH"))
+        def boom(q): raise RuntimeError("rate-limiting")
+        snap = app.agent_scan(["BONK"], analyze_fn=boom)
+        row = snap["latest"][0]
+        self.assertEqual(row["verdict"], "WATCH")  # not blanked to ERROR
+        self.assertTrue(row["stale"])
+        self.assertIn("rate-limiting", row["error"])
+        self.assertIn("last good scan", row["reason"])
     def test_agent_status_and_page_panel(self):
         st=app.agent_status()
         self.assertIn("BONK",st["watchlist"])
@@ -544,3 +594,5 @@ class ConvictionScore(unittest.TestCase):
             html=app.render_page()
         self.assertIn("/assets/coingecko-logo.svg",html)
         self.assertIn("/assets/geckoterminal-logo.svg",html)
+
+if __name__=="__main__": unittest.main()

@@ -29,7 +29,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 53 tests
+python3 -m unittest -v # 59 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):
@@ -52,9 +52,18 @@ market data, GeckoTerminal pools, Solana RPC — decides an action per
 token from the grounded flags (`ESCALATE` on a risk flag, `WATCH_ONLY`
 on a watch flag, `NO_RED_FLAG` otherwise; never a buy signal), records
 every scan, and raises an alert whenever a verdict changes. Scans are
-sequential and paced through the same cache/retry path as the UI, so
-the agent never hammers CoinGecko or public RPCs; a failed scan is
-recorded honestly as an error entry, never fabricated. Status, latest
+sequential, gapped between tokens, and paced through the same
+cache/cooldown path as the UI: CoinGecko pacing matches the plan
+(keyless access is IP-shared at roughly 5 calls/min, so keyless
+calls are spaced 13s; a Demo key at 100 calls/min is spaced 2s), a
+429 opens a cooldown circuit-breaker that serves stale cache or
+fails fast instead of hammering (every request, including 429s,
+counts toward the per-minute limit), and a token that still fails
+gets one deferred retry at the end of the pass, after the cooldown
+window. A failed rescan never blanks the panel: the last good row
+stays, marked stale with the failure attached; a token with no good
+scan yet is recorded honestly as an error entry, never fabricated.
+`GET /api/agent` also reports the live cooldown/pacing state. Status, latest
 decisions and alerts: `GET /api/agent` and the "Autonomous watch agent"
 panel on the live page. Scan state persists to `AGENT_STATE_FILE`
 (default `/tmp/longtail-agent-state.json`, atomic replace; point it at
@@ -83,11 +92,11 @@ CoinGecko data is the core of the product:
   address directly to its CoinGecko coin.
 - `GET /coins/{id}/market_chart?vs_currency=usd&days=30` — 30d history
   depth: return, high/low, drawdown from the 30d high, and daily
-  volatility (cached 30 min; high volatility and deep drawdown are
+  volatility (cached 60 min; high volatility and deep drawdown are
   risk flags).
 - `GET /coins/{id}/tickers` — exchange depth across CEX and DEX:
   deepest markets by reported volume, trust score, bid-ask spread,
-  and top-market volume concentration (cached 30 min; concentrated
+  and top-market volume concentration (cached 60 min; concentrated
   volume and wide spreads are risk flags).
 - Coin detail depth at no extra call: 14d/30d change, ATH distance,
   24h range, sentiment votes, and watchlist count.
@@ -202,7 +211,11 @@ lists:
   refusal) — the memo states that plainly.
 - Market depth is best-effort per leg: if CoinGecko rate-limits
   `market_chart` or `tickers` for a token outside cache, that card
-  says so honestly and the rest of the analysis still stands.
+  says so honestly and the rest of the analysis still stands. A
+  first-ever scan on a cold cache can still meet a 429 (keyless
+  limits are shared per IP); pacing, cooldown, stale cache, and the
+  deferred in-pass retry keep that to a marked-stale row instead of
+  a blank panel, and a free Demo key raises the limit to 100/min.
 - WebSocket streaming needs a paid CoinGecko plan (Basic & above)
   and the Pools Megafilter needs Analyst or above; the demo
   deployment shows both honest not-run statuses and runs on REST +
