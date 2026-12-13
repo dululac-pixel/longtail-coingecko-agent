@@ -35,7 +35,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 69 tests
+python3 -m unittest -v # 78 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):
@@ -238,7 +238,23 @@ lists:
   paid-plan call.
 - MCP depth uses the keyless MCP server with shared rate limits, so
   it can occasionally be unavailable; the card and memo say so.
-  Honeypot status is often "unknown" upstream and is shown as such.
+  Honeypot status is often "unknown" from CoinGecko MCP upstream;
+  an independent GoPlus Security read (EVM token_security is_honeypot
+  + taxes; Solana token_security mint/freeze/transfer flags) now
+  resolves it, plus the DEX-sells/spread/reserve cross-checks.
+- LLM reasoning is optional and grounded: set `GROQ_API_KEY` (or
+  `LLM_API_KEY` + `LLM_BASE_URL` + `LLM_MODEL`) and the model reasons
+  only over the grounded evidence (summary, bull/bear case, what
+  would change it); verdict/score stay rule-based. Without a key the
+  status says so honestly and deterministic verdict_reasons show.
+- Tokens not listed on CoinGecko still analyse: paste a contract
+  address (or an unknown ticker found via GeckoTerminal pool search)
+  and the run is built from GeckoTerminal + MCP + GoPlus + RPC,
+  labelled unlisted; CoinGecko-only legs are not applicable.
+- Scan state and best-effort caches persist to the state directory
+  (Railway volume mount auto-detected via RAILWAY_VOLUME_MOUNT_PATH,
+  else LONGTAIL_STATE_DIR, else /tmp) and restore on startup, so a
+  deploy serves stale-but-labelled data instead of blank legs.
   - Non-Solana chains get GeckoTerminal liquidity + MCP holder/GT
   depth; the authority leg is Solana-only and is replaced by an
   MCP verified/honeypot security leg, labelled as such. Coins with

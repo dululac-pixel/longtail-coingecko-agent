@@ -22,6 +22,11 @@ MCP = {"gt_score":59.3,"gt_verified":True,"is_honeypot":None,
  "top10_share_pct":40.36,"holders_chart_points":28,
  "holders_trend_30d_pct":-1.15,"source":"mcp","server":"https://mcp.api.coingecko.com/mcp"}
 app.mcp_depth = lambda mint, network='solana': MCP  # hermetic: no MCP network in unit tests
+_real_external_security = app.external_security
+EXT = {"provider":"GoPlus","network":"solana","is_honeypot":None,
+ "mintable":False,"freezable":False,"non_transferable":False,
+ "balance_mutable":False,"source":"goplus"}
+app.external_security = lambda contract, network='solana': EXT  # hermetic
 ONCHAIN = {"mint":"DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263","decimals":5,
  "mint_authority":None,"freeze_authority":None,"supply_ui":1000,"top_holders":[],
  "top5_share_pct":30.0,"source":"rpc","explorer":"https://solscan.io/token/x"}
@@ -678,5 +683,93 @@ class UsefulnessBestEffort(unittest.TestCase):
         liq=dict(LIQ,dex_txns_24h={"buys":100,"sells":0})
         out=app.safety_crosschecks({},ONCHAIN,liq,{},dict(MCP,is_honeypot=None))
         self.assertTrue(out["failed"])
+
+class FiveFixes(unittest.TestCase):
+    def test_goplus_evm_honeypot_resolved(self):
+        import io, json as j
+        payload={"code":1,"result":{"0x"+"1"*40:{
+            "is_honeypot":"0","buy_tax":"0","sell_tax":"0",
+            "is_open_source":"1","is_mintable":"0","hidden_owner":"0"}}}
+        class R(io.BytesIO):
+            def __enter__(s): return s
+            def __exit__(s,*a): s.close()
+        app._EXT_CACHE.clear()
+        with patch.object(app,"_open",return_value=R(j.dumps(payload).encode())):
+            out=_real_external_security("0x"+"1"*40,"eth")
+        self.assertIs(out["is_honeypot"],False)
+        safety=app.safety_crosschecks({},None,LIQ,{},dict(MCP,is_honeypot=None),out)
+        self.assertEqual(safety["honeypot_resolved"],"not_honeypot")
+    def test_goplus_solana_flags(self):
+        import io, json as j
+        mint="DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+        payload={"code":1,"result":{mint:{
+            "mintable":{"status":"0"},"freezable":{"status":"0"},
+            "non_transferable":"0","balance_mutable_authority":{"status":"0"}}}}
+        class R(io.BytesIO):
+            def __enter__(s): return s
+            def __exit__(s,*a): s.close()
+        app._EXT_CACHE.clear()
+        with patch.object(app,"_open",return_value=R(j.dumps(payload).encode())):
+            out=_real_external_security(mint,"solana")
+        self.assertIs(out["mintable"],False)
+        safety=app.safety_crosschecks({},ONCHAIN,LIQ,{},dict(MCP,is_honeypot=None),out)
+        self.assertEqual(safety["honeypot_resolved"],"cross_checked")
+    def test_llm_not_configured_honest(self):
+        import os
+        with patch.dict(os.environ,{},clear=True):
+            out,err=app.llm_reasoning({"verdict":"WATCH"})
+            self.assertIsNone(out); self.assertIsNone(err)
+            self.assertFalse(app.llm_status()["configured"])
+    def test_llm_reasoning_grounded_parse(self):
+        import io, json as j, os
+        reply={"choices":[{"message":{"content":j.dumps({
+            "summary":"WATCH because score 61.","bull_case":["reserve $1.2M"],
+            "bear_case":["thin liquidity"],"what_would_change":["reserve up"]})}}]}
+        class R(io.BytesIO):
+            def __enter__(s): return s
+            def __exit__(s,*a): s.close()
+        app._LLM_CACHE.clear()
+        with patch.dict(os.environ,{"GROQ_API_KEY":"test-key"}),\
+             patch.object(app,"_open",return_value=R(j.dumps(reply).encode())):
+            out,err=app.llm_reasoning({"verdict":"WATCH","score":61})
+        self.assertIsNone(err); self.assertIn("61",out["summary"])
+        self.assertTrue(out["grounded"])
+    def test_disk_cache_persist_roundtrip(self):
+        import os, tempfile, time
+        with tempfile.TemporaryDirectory() as td:
+            path=os.path.join(td,"cache.json")
+            with patch.object(app,"CACHE_STATE_FILE",path):
+                app._CACHE["/persist-test"]=(time.time(),{"a":1})
+                self.assertTrue(app._disk_cache_save(force=True))
+                app._CACHE.pop("/persist-test")
+                self.assertTrue(app._disk_cache_load())
+                self.assertEqual(app._CACHE["/persist-test"][1],{"a":1})
+                app._CACHE.pop("/persist-test",None)
+    def test_state_dir_volume_env(self):
+        import os
+        with patch.dict(os.environ,{"RAILWAY_VOLUME_MOUNT_PATH":"/data"}):
+            self.assertEqual(app._state_dir(),"/data")
+    def test_unlisted_token_analyze(self):
+        mint="DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+        def fake_gt(path):
+            if path.endswith("/info"):
+                return {"data":{"attributes":{"name":"NewCoin","symbol":"NEW"}}}
+            return {"data":{"attributes":{"name":"NewCoin","symbol":"NEW",
+                "price_usd":"0.01","fdv_usd":"1000000",
+                "volume_usd":{"h24":"50000"}}}}
+        with patch.object(app,"cg",side_effect=RuntimeError("not listed")),\
+             patch.object(app,"gt",side_effect=fake_gt),\
+             patch.object(app,"solana_onchain",return_value=ONCHAIN):
+            x=app.analyze(mint)
+        self.assertFalse(x["listed_on_coingecko"])
+        self.assertIn("not listed on CoinGecko",x["memo"])
+        self.assertNotIn("chart_30d",x["completeness"]["missing"])
+    def test_analyze_has_external_and_llm_fields(self):
+        with patch.object(app,"cg",side_effect=[COIN,[]]),\
+             patch.object(app,"solana_onchain",return_value=ONCHAIN):
+            x=app.analyze("bonk")
+        self.assertEqual(x["external_security"]["provider"],"GoPlus")
+        self.assertIn("status",x["llm"])
+        self.assertIn("GoPlus",x["memo"])
 
 if __name__=="__main__": unittest.main()

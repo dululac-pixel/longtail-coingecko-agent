@@ -45,6 +45,72 @@ HOLDER_RPCS = [u for u in [os.getenv("SOLANA_RPC_URL",""),
         "https://solana-mainnet.gateway.tatum.io"] if u]
 KEY = os.getenv("COINGECKO_API_KEY", "")
 
+def _state_dir():
+    """Durable state directory: explicit env, else a Railway volume
+    mount (RAILWAY_VOLUME_MOUNT_PATH is injected when a volume is
+    attached), else /data when present, else /tmp. This is what makes
+    scan state + caches survive a deploy instead of resetting."""
+    for cand in (os.getenv("LONGTAIL_STATE_DIR", ""),
+                 os.getenv("RAILWAY_VOLUME_MOUNT_PATH", ""),
+                 "/data" if os.path.isdir("/data") else ""):
+        if cand:
+            return cand
+    return "/tmp"
+
+STATE_DIR = _state_dir()
+CACHE_STATE_FILE = os.getenv("CACHE_STATE_FILE",
+                             os.path.join(STATE_DIR, "longtail-cache.json"))
+_PERSIST_CACHES = {}   # name -> cache dict {(key): (ts, value)}
+_cache_saved_at = [0.0]
+
+def _register_cache(name, cache):
+    _PERSIST_CACHES[name] = cache
+    return cache
+
+def _disk_cache_save(force=False):
+    """Persist best-effort caches (CoinGecko/GeckoTerminal/MCP/external
+    security) atomically, throttled. After a restart/deploy the agent
+    serves stale-but-labelled data instead of blank legs while fresh
+    calls are rate-limited. Best-effort: never kills a request."""
+    if not CACHE_STATE_FILE:
+        return False
+    if not force and time.time() - _cache_saved_at[0] < 30:
+        return False
+    try:
+        os.makedirs(os.path.dirname(CACHE_STATE_FILE) or ".", exist_ok=True)
+        tmp = CACHE_STATE_FILE + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({name: {("|".join(k) if isinstance(k, tuple) else str(k)): [v[0], v[1]] for k, v in c.items()}
+                       for name, c in _PERSIST_CACHES.items()}, fh)
+        os.replace(tmp, CACHE_STATE_FILE)
+        _cache_saved_at[0] = time.time()
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+def _disk_cache_load():
+    """Restore persisted caches at startup. Corrupt/missing = clean
+    start. Entries keep their original timestamps, so TTL/stale logic
+    still decides freshness honestly."""
+    if not CACHE_STATE_FILE:
+        return False
+    try:
+        with open(CACHE_STATE_FILE) as fh:
+            saved = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    loaded = False
+    for name, entries in (saved or {}).items():
+        cache = _PERSIST_CACHES.get(name)
+        if cache is None or not isinstance(entries, dict):
+            continue
+        for k, v in entries.items():
+            if isinstance(v, list) and len(v) == 2:
+                key = tuple(k.split("|", 1)) if "|" in k and name in (
+                    "mcp", "external") else k
+                cache[key] = (float(v[0]), v[1]); loaded = True
+    return loaded
+
 def fmt_price(v):
     """Human price, never scientific notation (BONK $0.00000188, not $1.88e-06)."""
     if v is None: return "—"
@@ -71,7 +137,7 @@ def _open(req, timeout=20):
 # retries burn the budget), a global cooldown circuit-breaker after
 # a 429 (serve stale / fail fast instead of hammering), and stale
 # cache served instead of an error whenever we have one.
-_CACHE = {}
+_CACHE = _register_cache('cg', {})
 _CACHE_TTL = float(os.getenv("CG_CACHE_TTL", "600"))
 _CG_LOCK = threading.Lock()
 _last_cg_call = [0.0]
@@ -135,7 +201,7 @@ def cg(path, ttl=None):
                 _last_cg_call[0] = time.time()
                 with _open(urllib.request.Request(CG + path, headers=h)) as r:
                     data = json.load(r)
-                _CACHE[path] = (time.time(), data)
+                _CACHE[path] = (time.time(), data); _disk_cache_save()
                 _cg_cooldown_until[0] = 0.0
                 return data
             except urllib.error.HTTPError as e:
@@ -164,7 +230,7 @@ def cg(path, ttl=None):
                                "wait a minute and run it again.") from None
         raise last
 
-_LIQ_CACHE = {}
+_LIQ_CACHE = _register_cache('gt', {})
 def gt(path):
     """GeckoTerminal (CoinGecko onchain) GET, cached 5 min. Best-effort
     hardening: one retry on 429/5xx, stale cache served instead of an
@@ -180,7 +246,7 @@ def gt(path):
                 "User-Agent": "LongTailAgent/1.0", "Accept": "application/json"})
             with _open(req, timeout=15) as r:
                 data = json.load(r)
-            _LIQ_CACHE[path] = (time.time(), data)
+            _LIQ_CACHE[path] = (time.time(), data); _disk_cache_save()
             return data
         except urllib.error.HTTPError as e:
             last = e
@@ -351,7 +417,7 @@ def _solana_onchain_live(mint):
         "explorer": f"https://solscan.io/token/{mint}",
     }
 
-def risk_flags(m, onchain, liquidity=None, depth=None, mcp=None):
+def risk_flags(m, onchain, liquidity=None, depth=None, mcp=None, external=None):
     flags = []
     mcap, vol = m.get("market_cap") or 0, m.get("volume_24h") or 0
     fdv = m.get("fully_diluted_valuation") or 0
@@ -397,11 +463,24 @@ def risk_flags(m, onchain, liquidity=None, depth=None, mcp=None):
             flags.append({"level": "watch", "text": f"Developer wallet holds {mcp['developer_holding_pct']:.1f}% of supply (CoinGecko MCP token info)."})
         if mcp.get("holders_trend_30d_pct") is not None and mcp["holders_trend_30d_pct"] < -10:
             flags.append({"level": "watch", "text": f"Holder count fell {abs(mcp['holders_trend_30d_pct']):.0f}% in 30d (CoinGecko MCP holders chart)."})
+    if external:
+        if external.get("is_honeypot") is True:
+            flags.append({"level": "risk", "text": "GoPlus flags this token as a honeypot (cannot sell)."})
+        if (external.get("sell_tax_pct") or 0) > 10:
+            flags.append({"level": "risk", "text": f"GoPlus sell tax is {external['sell_tax_pct']:.1f}%."})
+        if external.get("hidden_owner") is True:
+            flags.append({"level": "risk", "text": "GoPlus flags a hidden owner mechanism."})
+        if external.get("non_transferable") is True:
+            flags.append({"level": "risk", "text": "GoPlus: token is non-transferable (Solana Token-2022)."})
+        if external.get("balance_mutable") is True:
+            flags.append({"level": "risk", "text": "GoPlus: balance-mutable authority is live (Solana Token-2022)."})
+        if external.get("mintable") is True and not onchain:
+            flags.append({"level": "watch", "text": "GoPlus: contract is mintable."})
     if not flags:
         flags.append({"level": "ok", "text": "No red flag from these checks. That is not a buy signal."})
     return flags
 
-def safety_crosschecks(market, onchain, liquidity, depth, mcp):
+def safety_crosschecks(market, onchain, liquidity, depth, mcp, external=None):
     """Honeypot unknown is never assumed safe: cross-check sellability
     from independent live legs (DEX sells actually happening, spread,
     reserve, verified, authorities). Each check is named with its
@@ -438,10 +517,33 @@ def safety_crosschecks(market, onchain, liquidity, depth, mcp):
         add("GT verified (CoinGecko MCP)",
             "pass" if mcp.get("gt_verified") else "unknown",
             "token verified on GeckoTerminal" if mcp.get("gt_verified") else "not verified / not returned")
+    if external:
+        hp2=external.get("is_honeypot")
+        if hp2 is not None:
+            add("honeypot flag (GoPlus, independent)",
+                "fail" if hp2 else "pass",
+                "GoPlus flags honeypot" if hp2 else
+                f"GoPlus says not honeypot (buy tax {external.get('buy_tax_pct')}%, "
+                f"sell tax {external.get('sell_tax_pct')}%)")
+        else:  # Solana lane: transfer/mint/freeze flags decide
+            bad=[n for n in ("non_transferable","balance_mutable") if external.get(n)]
+            add("transfer restrictions (GoPlus Solana)",
+                "fail" if bad else "pass",
+                ("live: "+", ".join(bad)) if bad else
+                "transferable, no balance-mutable authority (GoPlus)")
+            add("mint/freeze (GoPlus Solana)",
+                "fail" if external.get("mintable") or external.get("freezable") else "pass",
+                f"mintable={external.get('mintable')}, freezable={external.get('freezable')} (GoPlus)")
     passed=sum(1 for c in checks if c["status"]=="pass")
     failed=[c["check"] for c in checks if c["status"]=="fail"]
     unknown=[c["check"] for c in checks if c["status"]=="unknown"]
+    resolved = ("honeypot" if (mcp or {}).get("is_honeypot") is True or
+                (external or {}).get("is_honeypot") is True else
+                "not_honeypot" if (mcp or {}).get("is_honeypot") is False or
+                (external or {}).get("is_honeypot") is False else
+                "cross_checked" if external else "unknown")
     return {"checks":checks,"passed":passed,"failed":failed,"unknown":unknown,
+            "honeypot_resolved":resolved,
             "note":"Independent sellability cross-checks; unknown honeypot is "
                    "decided by these legs, never assumed safe."}
 
@@ -672,7 +774,7 @@ def market_depth(coin_id):
 # tools/call execute), cached 30 min and single-flight: the keyless MCP
 # server has shared rate limits, so the agent never bursts it. The
 # execute code is fixed; only the validated mint is interpolated.
-_MCP_CACHE = {}
+_MCP_CACHE = _register_cache('mcp', {})
 _MCP_LOCK = threading.Lock()
 
 def _mcp_parse(body):
@@ -793,8 +895,172 @@ async function run(client) {{
                       f"topHolders.get + holdersChart.get ({network})",
             "server": MCP_URL,
         }
-        _MCP_CACHE[cache_key] = (time.time(), out)
+        _MCP_CACHE[cache_key] = (time.time(), out); _disk_cache_save()
         return out
+
+# --- External security (GoPlus) --------------------------------------------
+# CoinGecko MCP's is_honeypot is often null upstream. GoPlus Security
+# (docs.gopluslabs.io) answers the same question independently and
+# free/keyless: EVM token_security/{chain_id} returns is_honeypot,
+# buy/sell tax, open-source, mintable, hidden owner; the Solana beta
+# endpoint /solana/token_security returns mintable/freezable/
+# non-transferable/transfer-fee/hook/balance-mutable flags. Cached
+# 30 min + persisted; failure is honest, never assumed safe.
+GOPLUS = "https://api.gopluslabs.io/api/v1"
+GOPLUS_CHAIN_IDS = {"eth": "1", "bsc": "56", "polygon_pos": "137",
+                    "arbitrum": "42161", "base": "8453", "avax": "43114",
+                    "optimism": "10", "fantom": "250", "cronos": "25"}
+_EXT_CACHE = _register_cache("external", {})
+
+def _flag01(v):
+    return True if str(v) == "1" else False if str(v) == "0" else None
+
+def _status01(v):
+    if isinstance(v, dict):
+        return _flag01(v.get("status"))
+    return _flag01(v)
+
+def external_security(contract, network="solana"):
+    """Independent honeypot/security read from GoPlus. Returns a dict
+    with is_honeypot True/False/None (None only when GoPlus itself
+    does not answer it, e.g. Solana has no honeypot field — there the
+    mint/freeze/transfer flags decide)."""
+    if os.getenv("GOPLUS", "1") == "0":
+        raise RuntimeError("GoPlus disabled by GOPLUS=0")
+    if not contract:
+        raise RuntimeError("external security needs a contract address")
+    key = (network, contract)
+    hit = _EXT_CACHE.get(key)
+    if hit and time.time() - hit[0] < 1800:
+        return hit[1]
+    if network == "solana":
+        url = f"{GOPLUS}/solana/token_security?contract_addresses={contract}"
+    elif network in GOPLUS_CHAIN_IDS:
+        url = (f"{GOPLUS}/token_security/{GOPLUS_CHAIN_IDS[network]}"
+               f"?contract_addresses={contract}")
+    else:
+        raise RuntimeError(f"GoPlus has no token-security lane for {network}")
+    last = None
+    for attempt in range(2):  # one retry on transient failure
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "LongTailAgent/1.0",
+                "Accept": "application/json"})
+            with _open(req, timeout=20) as r:
+                data = json.load(r)
+            break
+        except Exception as e:
+            last = e
+            if attempt == 0:
+                time.sleep(2); continue
+            if hit:
+                return hit[1]
+            raise
+    result = data.get("result") or {}
+    row = result.get(contract) or result.get(contract.lower()) or \
+        (list(result.values())[0] if result else None)
+    if not row:
+        if hit:
+            return hit[1]
+        raise RuntimeError("GoPlus returned no security row for this contract")
+    if network == "solana":
+        out = {"provider": "GoPlus Security (Solana token security, beta)",
+               "network": network, "is_honeypot": None,
+               "mintable": _status01(row.get("mintable")),
+               "freezable": _status01(row.get("freezable")),
+               "non_transferable": _flag01(row.get("non_transferable")),
+               "balance_mutable": _status01(row.get("balance_mutable_authority")),
+               "closable": _status01(row.get("closable")),
+               "metadata_mutable": _status01(row.get("metadata_mutable")),
+               "transfer_hook": bool(row.get("transfer_hook")),
+               "transfer_fee": bool(row.get("transfer_fee")),
+               "trusted_token": bool(row.get("trusted_token")),
+               "holder_count": row.get("holder_count"),
+               "source": "GoPlus API /solana/token_security"}
+    else:
+        out = {"provider": "GoPlus Security (token security)",
+               "network": network,
+               "is_honeypot": _flag01(row.get("is_honeypot")),
+               "buy_tax_pct": _num(row.get("buy_tax")),
+               "sell_tax_pct": _num(row.get("sell_tax")),
+               "open_source": _flag01(row.get("is_open_source")),
+               "mintable": _flag01(row.get("is_mintable")),
+               "hidden_owner": _flag01(row.get("hidden_owner")),
+               "proxy": _flag01(row.get("is_proxy")),
+               "holder_count": row.get("holder_count"),
+               "source": f"GoPlus API /token_security/{GOPLUS_CHAIN_IDS[network]}"}
+    _EXT_CACHE[key] = (time.time(), out); _disk_cache_save()
+    return out
+
+# --- LLM reasoning layer ---------------------------------------------------
+# The verdict/score stay grounded rules (auditable); an LLM, when a key
+# is configured, only REASONS over that grounded evidence — it never
+# invents figures and never overrides the verdict. OpenAI-compatible
+# chat completions: GROQ_API_KEY (default Groq) or LLM_API_KEY +
+# LLM_BASE_URL + LLM_MODEL. No key = honest not_configured status plus
+# the deterministic verdict_reasons; the memo never claims LLM output
+# that did not happen. Cached 30 min per evidence hash.
+_LLM_CACHE = {}
+
+def llm_status():
+    key = os.getenv("LLM_API_KEY") or os.getenv("GROQ_API_KEY") or ""
+    return {"configured": bool(key),
+            "provider": os.getenv("LLM_PROVIDER", "Groq" if os.getenv("GROQ_API_KEY") else "OpenAI-compatible"),
+            "model": os.getenv("LLM_MODEL", "openai/gpt-oss-120b"),
+            "note": "LLM reasons only over grounded evidence; verdict/score "
+                    "stay rule-based." if key else
+                    "No LLM key configured (set GROQ_API_KEY or LLM_API_KEY); "
+                    "reasoning shown is the deterministic verdict_reasons."}
+
+def llm_reasoning(evidence):
+    """(dict|None, error|None). Evidence is the grounded result subset;
+    the model must cite only those figures and return strict JSON."""
+    key = os.getenv("LLM_API_KEY") or os.getenv("GROQ_API_KEY") or ""
+    if not key or os.getenv("LLM", "1") == "0":
+        return None, None
+    import hashlib
+    cache_key = hashlib.sha256(json.dumps(
+        evidence, sort_keys=True, default=str).encode()).hexdigest()
+    hit = _LLM_CACHE.get(cache_key)
+    if hit and time.time() - hit[0] < 1800:
+        return hit[1], None
+    base = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    model = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
+    prompt = (
+        "You are a token due-diligence analyst. Reason ONLY over the "
+        "grounded evidence JSON below; never invent a figure, never "
+        "give buy/sell advice, never override the verdict. Return "
+        "strict JSON only: {\"summary\": str, \"bull_case\": [str], "
+        "\"bear_case\": [str], \"what_would_change\": [str]}. Each "
+        "bullet must cite a figure or flag from the evidence.\n"
+        + json.dumps(evidence, default=str)[:6000])
+    body = json.dumps({"model": model, "temperature": 0.2,
+                       "messages": [{"role": "user", "content": prompt}],
+                       "response_format": {"type": "json_object"}}).encode()
+    try:
+        req = urllib.request.Request(
+            base.rstrip("/") + "/chat/completions", data=body, headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {key}",
+                "User-Agent": "LongTailAgent/1.0"})
+        with _open(req, timeout=45) as r:
+            data = json.load(r)
+        text = data["choices"][0]["message"]["content"]
+        out = json.loads(text)
+        cleaned = {"summary": str(out.get("summary") or "")[:600],
+                   "bull_case": [str(x)[:300] for x in (out.get("bull_case") or [])][:5],
+                   "bear_case": [str(x)[:300] for x in (out.get("bear_case") or [])][:5],
+                   "what_would_change": [str(x)[:300] for x in
+                                         (out.get("what_would_change") or [])][:5],
+                   "model": model, "grounded": True,
+                   "note": "LLM reasoning over grounded evidence only; "
+                           "verdict/score remain rule-based."}
+        if not cleaned["summary"]:
+            raise RuntimeError("LLM returned empty reasoning")
+        _LLM_CACHE[cache_key] = (time.time(), cleaned)
+        return cleaned, None
+    except Exception as e:  # honest failure, deterministic reasons remain
+        return None, f"LLM reasoning failed honestly: {e}"
 
 # --- CoinGecko Pools Megafilter + pool discovery ---------------------------
 # Official docs (coingecko.com/learn/megafilter-endpoint +
@@ -900,8 +1166,86 @@ def discovery(limit=8):
             out["megafilter_error"] = str(e)
     return out
 
+def _unlisted_detail(contract, network, platform):
+    """Token NOT listed on CoinGecko: build the analysis from
+    GeckoTerminal token data instead of refusing. Price/FDV/volume
+    come from GeckoTerminal and are labelled as such; CoinGecko-only
+    legs (chart/tickers/comparables) are not applicable, never faked."""
+    tok = gt(f"/networks/{network}/tokens/{contract}")["data"]["attributes"]
+    name, symbol = tok.get("name") or "Unlisted token", tok.get("symbol") or "?"
+    try:
+        info = gt(f"/networks/{network}/tokens/{contract}/info")["data"]["attributes"]
+        name = info.get("name") or name; symbol = info.get("symbol") or symbol
+    except Exception:
+        pass
+    price = _num(tok.get("price_usd")) or 0
+    fdv = _num(tok.get("fdv_usd"))
+    mcap = _num(tok.get("market_cap_usd")) or fdv or 0
+    vol = _num((tok.get("volume_usd") or {}).get("h24")) or 0
+    return {"id": f"unlisted-{network}-{contract[:12].lower()}",
+            "name": name, "symbol": symbol, "categories": [],
+            "image": {"large": tok.get("image_url") or ""},
+            "platforms": {platform: contract}, "market_cap_rank": None,
+            "_unlisted": True, "_network": network, "_platform": platform,
+            "market_data": {
+                "current_price": {"usd": price},
+                "market_cap": {"usd": mcap},
+                "fully_diluted_valuation": {"usd": fdv},
+                "total_volume": {"usd": vol},
+                "price_change_percentage_24h": None,
+                "price_change_percentage_7d": None,
+                "ath": {}, "circulating_supply": None, "total_supply": None,
+                "sparkline_7d": {"price": []}}}
+
+def _gt_search_unlisted(q):
+    """Unknown ticker/name: GeckoTerminal pool search finds the token
+    even when CoinGecko does not list it. Exact symbol match wins,
+    then deepest reserve."""
+    data = gt("/search/pools?query=" + urllib.parse.quote(q)
+              + "&include=base_token,dex")
+    included = {(i.get("type"), i.get("id")): i
+                for i in data.get("included") or []}
+    best = None
+    for pool in data.get("data") or []:
+        row = _pool_row(pool, included)
+        addr, sym = row.get("base_token_address"), row.get("base_token_symbol")
+        if not addr:
+            continue
+        net = (pool.get("id") or "").split("_")[0]
+        plat = next((k for k, v in PLATFORM_NETWORKS.items() if v == net), None)
+        if not plat:
+            continue
+        rank = (0 if (sym or "").lower() == q.lower() else 1,
+                -(row.get("reserve_usd") or 0))
+        if best is None or rank < best[0]:
+            best = (rank, addr, net, plat)
+    if not best:
+        raise RuntimeError(f"No CoinGecko or GeckoTerminal token matches “{q}”.")
+    return _unlisted_detail(best[1], best[2], best[3])
+
 def analyze(raw):
-    d = _resolve_coin(raw)
+    q = (raw or "").strip().lstrip("$")
+    try:
+        d = _resolve_coin(raw)
+    except Exception:
+        # Usefulness: unlisted tokens still get a full due-diligence
+        # run (GeckoTerminal + MCP + GoPlus + RPC), labelled unlisted.
+        if MINT_RE.match(q):
+            d = _unlisted_detail(q, "solana", "solana")
+        elif EVM_RE.match(q):
+            last = None; d = None
+            for plat, net in (("ethereum", "eth"), ("binance-smart-chain", "bsc"),
+                              ("base", "base"), ("polygon-pos", "polygon_pos"),
+                              ("arbitrum-one", "arbitrum")):
+                try:
+                    d = _unlisted_detail(q, net, plat); break
+                except Exception as e:
+                    last = e
+            if d is None:
+                raise RuntimeError(
+                    f"No CoinGecko/GeckoTerminal token matches contract “{q}”.") from last
+        else:
+            d = _gt_search_unlisted(q)
     coin_id = d["id"]
     md = d["market_data"]
     market = {
@@ -934,14 +1278,15 @@ def analyze(raw):
         except Exception as e:  # honest partial result, never fabricated
             onchain_error = str(e)
     cats = d.get("categories") or []
-    comparables, comparables_category = _comparables(coin_id, cats)
+    unlisted = bool(d.get("_unlisted"))
+    comparables, comparables_category = ([], "") if unlisted else _comparables(coin_id, cats)
     liquidity, liquidity_error = None, None
     if mint:
         try:
             liquidity = dex_liquidity(mint, network)
         except Exception as e:  # honest partial result, never fabricated
             liquidity_error = str(e)
-    depth = market_depth(coin_id)
+    depth = {"chart_30d": None, "tickers": None, "errors": {}} if unlisted else market_depth(coin_id)
     mcp, mcp_error = None, None
     if mint:
         try:
@@ -949,11 +1294,17 @@ def analyze(raw):
         except Exception as e:  # honest partial result, never fabricated
             mcp_error = str(e)
     mega, mega_error = None, None
-    if mint:
+    if mint and not unlisted:
         try:
             mega = megafilter_screen(mint, network=network)
         except Exception as e:  # honest partial result, never fabricated
             mega_error = str(e)
+    external, external_error = None, None
+    if mint:
+        try:
+            external = external_security(mint, network)
+        except Exception as e:  # honest partial result, never fabricated
+            external_error = str(e)
     if onchain and onchain.get("top5_share_pct") is None and mcp \
             and mcp.get("top_holders"):
         shares=[h["share_pct"] for h in mcp["top_holders"][:5]
@@ -962,17 +1313,19 @@ def analyze(raw):
             onchain=dict(onchain)
             onchain["top5_share_pct"]=round(sum(shares),2)
             onchain["top5_source"]="CoinGecko MCP top holders (RPC holders missing)"
-    flags = risk_flags(market, onchain, liquidity, depth, mcp)
-    safety = safety_crosschecks(market, onchain, liquidity, depth, mcp)
+    flags = risk_flags(market, onchain, liquidity, depth, mcp, external)
+    safety = safety_crosschecks(market, onchain, liquidity, depth, mcp, external)
     if safety["failed"] and not any(f["level"]=="risk" for f in flags):
         flags.append({"level":"risk","text":"Safety cross-check failed: "+", ".join(safety["failed"])+"."})
     score = conviction_score(market, onchain, liquidity, depth, mcp, flags)
     # Data completeness: best-effort legs are named, not hidden — the
     # judge/user sees exactly which sources answered this run.
-    legs = {"market": True, "comparables": bool(comparables),
-            "chart_30d": bool(depth.get("chart_30d")),
-            "tickers": bool(depth.get("tickers")),
+    legs = {"market": True,
+            "comparables": None if unlisted else bool(comparables),
+            "chart_30d": None if unlisted else bool(depth.get("chart_30d")),
+            "tickers": None if unlisted else bool(depth.get("tickers")),
             "dex_liquidity": bool(liquidity), "mcp_depth": bool(mcp),
+            "external_security": bool(external) if mint else None,
             "onchain_rpc": bool(onchain) if network == "solana" else None}
     applicable = {k: v for k, v in legs.items() if v is not None}
     completeness = {
@@ -987,15 +1340,28 @@ def analyze(raw):
     platforms = {k:v for k,v in (d.get("platforms") or {}).items() if v}
     verdict = ("CAUTION" if any(f["level"] == "risk" for f in flags)
                else "WATCH" if any(f["level"] == "watch" for f in flags) else "CLEAN CHECKS")
-    cg_url = f"https://www.coingecko.com/en/coins/{coin_id}"
+    reasoning, reasoning_error = llm_reasoning({
+        "coin": d["symbol"], "verdict": verdict, "score": score,
+        "flags": flags, "safety": safety, "completeness": completeness,
+        "market": {k: market.get(k) for k in
+                   ("price_usd", "market_cap", "volume_24h", "change_24h")},
+        "liquidity_reserve_usd": (liquidity or {}).get("total_reserve_usd"),
+        "mcp": {k: (mcp or {}).get(k) for k in
+                ("gt_score", "is_honeypot", "holders_count", "top10_share_pct")},
+        "external_security": external})
+    cg_url = (f"https://www.geckoterminal.com/{network}/tokens/{mint}"
+              if unlisted and mint else
+              f"https://www.coingecko.com/en/coins/{coin_id}")
     seg = []  # (text, url|None) — every figure links to its source
     seg.append((f"{d['name']} ({d['symbol'].upper()}) trades at ", None))
     seg.append((f"${fmt_price(market['price_usd'])}", cg_url))
-    seg.append((f" ({market['change_24h']:+.2f}% in 24h) with a ", None))
+    seg.append((f" ({market['change_24h']:+.2f}% in 24h) with a ", None)
+               if market.get("change_24h") is not None else (" with a ", None))
     seg.append((f"${market['market_cap']:,.0f}", cg_url))
     seg.append((" market cap and ", None))
     seg.append((f"${market['volume_24h']:,.0f}", cg_url))
-    seg.append((" of 24h volume — all CoinGecko live figures. ", None))
+    seg.append((" of 24h volume — " + ("GeckoTerminal figures (not listed on CoinGecko). "
+                if unlisted else "all CoinGecko live figures. "), None))
     if onchain:
         seg.append((f"On Solana, mint {mint[:6]}…{mint[-6:]} has supply ", None))
         seg.append((f"{onchain['supply_ui']:,.0f}", onchain["explorer"]))
@@ -1078,6 +1444,20 @@ def analyze(raw):
         seg.append((f"${fmt_price(stream_latest['price_usd'])}",
                     "https://docs.coingecko.com/websocket"))
         seg.append((f" via {stream_latest['channel']}. ", None))
+    if external:
+        if external.get("is_honeypot") is not None:
+            seg.append((f"GoPlus independent security: honeypot="
+                        f"{'YES' if external['is_honeypot'] else 'no'}, buy tax "
+                        f"{external.get('buy_tax_pct')}%, sell tax "
+                        f"{external.get('sell_tax_pct')}%. ",
+                        "https://docs.gopluslabs.io"))
+        else:
+            seg.append((f"GoPlus Solana security: mintable={external.get('mintable')}, "
+                        f"freezable={external.get('freezable')}, "
+                        f"non-transferable={external.get('non_transferable')}. ",
+                        "https://docs.gopluslabs.io"))
+    elif mint:
+        seg.append(("GoPlus external security was not returned this run. ", None))
     seg.append((f"Conviction score {score['score']}/100 ({score['tier']}, grounded components in the score field). ", None))
     seg.append((f"Data completeness {completeness['returned']}/"
                 f"{completeness['applicable']} legs"
@@ -1104,6 +1484,10 @@ def analyze(raw):
         "comparables_category": comparables_category,
         "liquidity": liquidity, "liquidity_error": liquidity_error,
         "depth": depth, "mcp": mcp, "mcp_error": mcp_error,
+        "external_security": external, "external_error": external_error,
+        "listed_on_coingecko": not unlisted,
+        "llm": {"status": llm_status(), "reasoning": reasoning,
+                "error": reasoning_error},
         "megafilter": mega, "megafilter_error": mega_error,
         "stream": {"status": ws_status(), "latest": stream_latest},
         "flags": flags, "safety": safety, "verdict": verdict,
@@ -1118,6 +1502,7 @@ def analyze(raw):
                     "CoinGecko Pools Megafilter /onchain/pools/megafilter "
                     "(Analyst tier or above; status in megafilter field) + "
                     "GeckoTerminal trending/new pools discovery (/api/discovery)",
+                    "GoPlus Security token security (independent honeypot check)",
                     "Solana mainnet RPC" if onchain else "Solana RPC not reached / no mint"],
         "attribution": "Data powered by CoinGecko",
     }
@@ -1139,7 +1524,8 @@ WATCH_INTERVAL = max(300, int(os.getenv("AGENT_INTERVAL_SECONDS", "1800")))
 # progressively the moment it lands, instead of only at end of scan:
 # the panel fills in token by token and says a scan is in progress.
 # Point AGENT_STATE_FILE at a mounted volume for cross-deploy history.
-AGENT_STATE_FILE = os.getenv("AGENT_STATE_FILE", "/tmp/longtail-agent-state.json")
+AGENT_STATE_FILE = os.getenv("AGENT_STATE_FILE",
+                             os.path.join(STATE_DIR, "longtail-agent-state.json"))
 _AGENT = {"started_at": None, "last_scan_at": None, "next_scan_at": None,
           "scans": 0, "latest": [], "alerts": [], "running": False,
           "scan_in_progress": False, "current_query": None,
@@ -1155,6 +1541,7 @@ def _agent_persist_locked():
     if not AGENT_STATE_FILE:
         return False
     try:
+        os.makedirs(os.path.dirname(AGENT_STATE_FILE) or ".", exist_ok=True)
         tmp = AGENT_STATE_FILE + ".tmp"
         with open(tmp, "w") as fh:
             json.dump({k: _AGENT[k] for k in
@@ -1328,6 +1715,10 @@ def agent_status():
                 "current_query": _AGENT["current_query"],
                 "restored_from_state": _AGENT["restored_from_state"],
                 "state_persisted": bool(AGENT_STATE_FILE),
+                "state_dir": STATE_DIR,
+                "state_on_volume": bool(os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
+                                        or os.getenv("LONGTAIL_STATE_DIR")),
+                "cache_state_file": CACHE_STATE_FILE,
                 "coingecko_cooldown_seconds": round(cg_cooldown_remaining(), 1),
                 "coingecko_min_interval_seconds": cg_min_interval(),
                 "latest": list(_AGENT["latest"]),
@@ -1738,6 +2129,7 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
   ${x.score?`<dl class="stats">${x.score.components.map(k=>`<div class="stat"><dt>${esc(k.component)}</dt><dd>${k.points} / ${k.max} · ${esc(k.why)}</dd></div>`).join('')}</dl><p class="note">${esc(x.score.note)}</p>`:''}
   ${x.safety?`<p class="note">Safety cross-checks: <b>${x.safety.passed}/${x.safety.checks.length} pass</b>${x.safety.failed.length?' · failed: '+esc(x.safety.failed.join(', ')):''}${x.safety.unknown.length?' · unknown: '+esc(x.safety.unknown.join(', ')):''}</p><dl class="stats">${x.safety.checks.map(k=>`<div class="stat"><dt>${esc(k.check)}</dt><dd>${esc(k.status)} · ${esc(k.why)}</dd></div>`).join('')}</dl>`:''}
   ${x.completeness?`<p class="note">Data completeness: <b>${x.completeness.returned}/${x.completeness.applicable} legs (${x.completeness.pct}%)</b>${x.completeness.missing.length?' · missing: '+esc(x.completeness.missing.join(', '))+' — named, never fabricated':''}${x.chain&&x.chain.network?' · onchain lane: '+esc(x.chain.platform)+' ('+esc(x.chain.network)+')':''}</p>`:''}
+  ${x.llm&&x.llm.reasoning?`<p class="note">LLM reasoning (${esc(x.llm.reasoning.model)}, grounded evidence only): ${esc(x.llm.reasoning.summary)}</p><dl class="stats"><div class="stat"><dt>Bull case</dt><dd>${esc((x.llm.reasoning.bull_case||[]).join(' · '))}</dd></div><div class="stat"><dt>Bear case</dt><dd>${esc((x.llm.reasoning.bear_case||[]).join(' · '))}</dd></div><div class="stat"><dt>What would change it</dt><dd>${esc((x.llm.reasoning.what_would_change||[]).join(' · '))}</dd></div></dl>`:x.llm?`<p class="note">LLM reasoning: ${esc(x.llm.error||x.llm.status.note)}</p>`:''}
   <p class="memo">${x.memo_html||esc(x.memo)}</p></section>
  <section class="card"><h2>Risk flags</h2>
   ${x.flags.map(f=>`<div class="flag ${esc(f.level)}"><i></i><span>${esc(f.text)}</span></div>`).join('')}</section>
@@ -1979,6 +2371,8 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._send(502, json.dumps({"error": str(e)}), "application/json")
         return self._send(200, render_page(), "text/html; charset=utf-8")
+
+_disk_cache_load()
 
 if __name__ == "__main__":
     if "--agent-once" in sys.argv:  # one autonomous pass, JSON to stdout
