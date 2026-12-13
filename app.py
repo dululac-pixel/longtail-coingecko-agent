@@ -168,7 +168,7 @@ def _cg_bucket():
     if interval <= 0:
         return 99.0, 0.0
     if interval >= 10:      # keyless ~5/min: burst 4 (one cold
-        return 4.0, 20.0    # analysis), then slow 20s/token refill
+        return 6.0, 15.0    # analysis), then 15s/token refill (4/min)
     if interval >= 1:       # demo key 100/min
         return 6.0, interval
     return 10.0, interval   # paid
@@ -201,7 +201,11 @@ def _cg_acquire(background):
                 if gained > 0:
                     _cg_tokens[0] = min(capacity, _cg_tokens[0] + gained)
                     _cg_refill_at[0] = now
-                if _cg_tokens[0] >= 1 and (not background
+                # Background (scan/prewarm) must leave a reserve of
+                # 3 tokens so a visitor's cold analysis never queues
+                # behind the autonomous scan (measured 105s live).
+                need = 3.0 if background else 1.0
+                if _cg_tokens[0] >= need and (not background
                                            or _cg_fg_waiting[0] == 0):
                     _cg_tokens[0] -= 1
                     return
@@ -268,7 +272,7 @@ def _cg_fetch(path, hit):
             if e.code != 429:
                 break
             delay = _retry_after(e)
-            if attempt == 0 and (delay is None or delay <= 20):
+            if attempt == 0 and (delay is not None and delay <= 5 or _cg_is_background() and (delay is None or delay <= 20)):
                 # Short/absent Retry-After: wait the server's delay
                 # (or one pacing slot) and retry exactly once.
                 time.sleep(delay if delay is not None
@@ -724,7 +728,25 @@ def conviction_score(m, onchain, liquidity=None, depth=None, mcp=None, flags=Non
             "note":"Grounded component score from live figures only; missing legs score 0. Not a buy signal."}
 
 ALIASES = {"bonk": "bonk", "jup": "jupiter-exchange-solana", "pyth": "pyth-network",
-           "wif": "dogwifcoin", "sol": "solana", "ray": "raydium", "orca": "orca"}
+           "wif": "dogwifcoin", "sol": "solana", "ray": "raydium", "orca": "orca",
+           "btc": "bitcoin", "eth": "ethereum", "usdt": "tether", "bnb": "binancecoin",
+           "xrp": "ripple", "doge": "dogecoin", "ada": "cardano", "trx": "tron",
+           "link": "chainlink", "avax": "avalanche-2", "xlm": "stellar", "sui": "sui",
+           "hbar": "hedera-hashgraph", "dot": "polkadot", "ltc": "litecoin",
+           "bch": "bitcoin-cash", "uni": "uniswap", "near": "near", "pepe": "pepe",
+           "apt": "aptos", "icp": "internet-computer", "etc": "ethereum-classic",
+           "render": "render-token", "fil": "filecoin", "arb": "arbitrum",
+           "op": "optimism", "inj": "injective-protocol", "tia": "celestia",
+           "sei": "sei-network", "rune": "thorchain", "grt": "the-graph",
+           "algo": "algorand", "vet": "vechain", "atom": "cosmos", "xmr": "monero",
+           "kas": "kaspa", "ondo": "ondo-finance", "tao": "bittensor",
+           "wld": "worldcoin-wld", "floki": "floki", "popcat": "popcat",
+           "hype": "hyperliquid", "pengu": "pudgy-penguins", "trump": "official-trump",
+           "fartcoin": "fartcoin", "virtual": "virtual-protocol", "spx": "spx6900"}
+# Learned ticker->id from CoinGecko search, persisted: a ticker whose
+# id differs (RENDER -> render-token) otherwise costs 3 rate-limited
+# calls (404 guess + search + detail) on every cold load.
+_ALIAS_CACHE = _register_cache('alias', {})
 MINT_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 _COIN_Q = ("?localization=false&tickers=false&community_data=false"
            "&developer_data=false&sparkline=true")
@@ -753,7 +775,8 @@ def _resolve_coin(raw):
             f"No CoinGecko coin matches contract \u201c{q}\u201d on "
             "Ethereum/BSC/Base/Polygon/Arbitrum — try a ticker or coin id.") from last
     coin_id = re.sub(r"[^a-z0-9\-]", "", q.lower())[:80] or "solana"
-    coin_id = ALIASES.get(coin_id, coin_id)
+    learned = _ALIAS_CACHE.get(coin_id)
+    coin_id = ALIASES.get(coin_id) or (learned[1] if learned else coin_id)
     try:
         return _coin_detail(coin_id)
     except urllib.error.HTTPError as e:
@@ -766,6 +789,7 @@ def _resolve_coin(raw):
     exact = [c for c in found if (c.get("symbol") or "").lower() == q.lower()]
     pool = exact or found
     pool.sort(key=lambda c: c.get("market_cap_rank") or 10**9)
+    _ALIAS_CACHE[q.lower()] = (time.time(), pool[0]["id"]); _disk_cache_save()
     return _coin_detail(pool[0]["id"])
 
 # Broad buckets make useless comparables; specific categories win.
@@ -915,7 +939,7 @@ def _mcp_parse(body):
         raise RuntimeError(f"CoinGecko MCP error: {payload['error']}")
     return payload.get("result") or {}
 
-def _mcp_post(payload, session=None, timeout=45):
+def _mcp_post(payload, session=None, timeout=20):
     h = {"Content-Type": "application/json",
          "Accept": "application/json, text/event-stream",
          "User-Agent": "LongTailAgent/1.0"}
@@ -1426,10 +1450,22 @@ def analyze(raw):
         "external": _leg(external_security, mint, network) if mint else None,
     }
     _done = {}
-    with ThreadPoolExecutor(max_workers=7) as _ex:
-        _futs = {k: _ex.submit(fn) for k, fn in _jobs.items() if fn}
-        for k, fut in _futs.items():
-            _done[k] = fut.result()
+    # Foreground deadline: a cold visitor must not wait >~20s for
+    # best-effort legs queued on the keyless rate limit (measured
+    # 105s live). Legs that miss the deadline are named missing and
+    # keep running in background, filling cache for the next click.
+    _budget = float(os.getenv("ANALYZE_BUDGET_SECONDS", "20")) \
+        if not _bg else 180.0
+    _ex = ThreadPoolExecutor(max_workers=7)
+    _futs = {k: _ex.submit(fn) for k, fn in _jobs.items() if fn}
+    _deadline = time.time() + _budget
+    for k, fut in _futs.items():
+        try:
+            _done[k] = fut.result(timeout=max(0.1, _deadline - time.time()))
+        except Exception:
+            _done[k] = (None, "still loading (rate-limit queue) — "
+                              "run again in a few seconds for the full read")
+    _ex.shutdown(wait=False)
     onchain, onchain_error = _done.get("onchain", (None, None))
     _comp, _comp_err = _done.get("comparables", (None, None))
     comparables, comparables_category = _comp if _comp else ([], "")

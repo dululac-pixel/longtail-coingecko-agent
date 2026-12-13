@@ -71,8 +71,11 @@ class CacheRetry(unittest.TestCase):
             self.assertEqual(app.cg("/x"),{"a":1}); self.assertEqual(app.cg("/x"),{"a":1})
         self.assertEqual(o.call_count,1)
     def test_429_retried_then_ok(self):
+        # Background legs retry once; foreground fails fast instead
+        # of sleeping through the rate-limit window (cold-load fix).
         import urllib.error
         err=urllib.error.HTTPError("u",429,"rate",{},None)
+        app._cg_set_background(True)
         with patch.object(app,"_open",side_effect=[err,self._resp({"b":2})]), patch.object(app.time,"sleep",lambda s:None):
             self.assertEqual(app.cg("/y"),{"b":2})
     def test_429_stale_served(self):
@@ -111,6 +114,7 @@ class CacheRetry(unittest.TestCase):
     def test_second_429_opens_cooldown(self):
         import urllib.error
         err = urllib.error.HTTPError("u", 429, "rate", {}, None)
+        app._cg_set_background(True)
         with patch.object(app, "_open", side_effect=err) as o, \
              patch.object(app.time, "sleep", lambda s: None):
             with self.assertRaisesRegex(RuntimeError, "rate-limiting"):
@@ -131,12 +135,24 @@ class CacheRetry(unittest.TestCase):
         # Cold analysis legs burst together; sustained rate stays at
         # the plan limit (bucket empties, next token waits refill).
         import time
-        for _ in range(4):
+        for _ in range(6):
             app._cg_acquire(False)
         self.assertLess(app._cg_tokens[0], 1)  # burst capacity spent
         capacity, refill = app._cg_bucket()
-        self.assertEqual(capacity, 4.0)
+        self.assertEqual(capacity, 6.0)
         self.assertGreaterEqual(refill, 12)  # keyless sustained pace
+    def test_ticker_aliases_skip_search(self):
+        # RENDER != render-token id: alias avoids 404+search+detail
+        # (3 rate-limited calls) on cold load.
+        self.assertEqual(app.ALIASES["render"], "render-token")
+        self.assertEqual(app.ALIASES["btc"], "bitcoin")
+    def test_background_reserves_foreground_tokens(self):
+        import threading
+        app._cg_tokens[0] = 2.0; app._cg_refill_at[0] = app.time.time()
+        done = []
+        t = threading.Thread(target=lambda: (app._cg_acquire(True), done.append(1)), daemon=True)
+        t.start(); t.join(timeout=0.5)
+        self.assertEqual(done, [])  # bg waits, reserve kept for visitor
     def test_prewarm_covers_ui_chips(self):
         for chip in ("BONK", "JUP", "PYTH", "WIF", "SOL", "PEPE", "LINK"):
             self.assertIn(chip, app.PREWARM)
