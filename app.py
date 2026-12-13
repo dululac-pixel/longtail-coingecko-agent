@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """LongTail Due Diligence Agent — CoinGecko data + Solana onchain checks.
 
-Give it a CoinGecko coin id (e.g. solana, bonk, jupiter-exchange-solana).
+Give it a ticker (JUP), a Solana mint address, or a CoinGecko coin id.
 The agent gathers live market data from the CoinGecko API, resolves the
 Solana mint from CoinGecko platforms, then reads that mint directly from
 Solana mainnet RPC (supply, mint/freeze authority, largest holders).
@@ -13,6 +13,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CG = "https://api.coingecko.com/api/v3"
 RPCS = [u for u in [os.getenv("SOLANA_RPC_URL",""),
+        "https://api.mainnet-beta.solana.com",
+        "https://solana-mainnet.gateway.tatum.io"] if u]
+# getTokenLargestAccounts is a heavy indexed call most public RPCs refuse
+# or 429. Dedicated pool, each tried once per run, success cached 30 min:
+# MagicBlock + Solana Vibe Station are the keyless endpoints known to
+# serve it; official + Tatum stay as fallbacks. SOLANA_RPC_URL (a keyed
+# provider URL) always goes first when configured.
+HOLDER_RPCS = [u for u in [os.getenv("SOLANA_RPC_URL",""),
+        "https://rpc.magicblock.app/mainnet",
+        "https://public.rpc.solanavibestation.com",
         "https://api.mainnet-beta.solana.com",
         "https://solana-mainnet.gateway.tatum.io"] if u]
 KEY = os.getenv("COINGECKO_API_KEY", "")
@@ -81,17 +91,16 @@ def cg(path):
                                "wait a minute and run it again.") from None
         raise last
 
-def rpc(method, params):
+def rpc(method, params, urls=None, timeout=20):
     # Public RPCs rate-limit (429). Try each endpoint once, then stop —
     # never hammer. Caller reports the failure honestly.
-    import time
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     last = None
-    for i, url in enumerate(RPCS):
+    for i, url in enumerate(urls or RPCS):
         if i: time.sleep(1.2)
         try:
             req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-            with _open(req) as r:
+            with _open(req, timeout=timeout) as r:
                 out = json.load(r)
             if "error" in out:
                 last = RuntimeError(f"Solana RPC {method}: {out['error']}"); continue
@@ -101,6 +110,32 @@ def rpc(method, params):
     raise last
 
 _ONCHAIN_CACHE = {}
+_HOLDER_CACHE = {}
+
+def _largest_accounts(mint):
+    """Top token accounts via the holder pool; {"value": []} if all refuse.
+    Endpoints are tried in parallel (each once, 8s cap) so a hanging
+    public RPC cannot stall the page; a success is cached 30 minutes."""
+    hit = _HOLDER_CACHE.get(mint)
+    if hit and time.time() - hit[0] < 1800:
+        return hit[1]
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    def one(url):
+        return rpc("getTokenLargestAccounts", [mint], urls=[url], timeout=8)
+    try:
+        with ThreadPoolExecutor(max_workers=len(HOLDER_RPCS)) as ex:
+            futs = [ex.submit(one, u) for u in HOLDER_RPCS]
+            for fut in as_completed(futs, timeout=10):
+                try:
+                    out = fut.result()
+                except Exception:
+                    continue
+                if out.get("value"):
+                    _HOLDER_CACHE[mint] = (time.time(), out)
+                    return out
+    except Exception:
+        pass
+    return {"value": []}
 
 def solana_onchain(mint):
     """Read mint account + supply + largest holders from Solana mainnet."""
@@ -114,10 +149,7 @@ def solana_onchain(mint):
 def _solana_onchain_live(mint):
     info = rpc("getAccountInfo", [mint, {"encoding": "jsonParsed"}])
     supply = rpc("getTokenSupply", [mint])
-    try:  # heaviest call; some public RPCs refuse it — degrade honestly
-        largest = rpc("getTokenLargestAccounts", [mint])
-    except Exception:
-        largest = {"value": []}
+    largest = _largest_accounts(mint)
     parsed = ((info.get("value") or {}).get("data") or {}).get("parsed", {}).get("info", {})
     total = float(supply["value"]["uiAmount"] or 0)
     holders = []
@@ -159,10 +191,81 @@ def risk_flags(m, onchain):
         flags.append({"level": "ok", "text": "No red flag from these checks. That is not a buy signal."})
     return flags
 
-def analyze(coin_id):
-    coin_id = re.sub(r"[^a-z0-9\-]", "", coin_id.lower())[:80] or "solana"
-    d = cg(f"/coins/{coin_id}?localization=false&tickers=false&community_data=false"
+ALIASES = {"bonk": "bonk", "jup": "jupiter-exchange-solana", "pyth": "pyth-network",
+           "wif": "dogwifcoin", "sol": "solana", "ray": "raydium", "orca": "orca"}
+MINT_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
+_COIN_Q = ("?localization=false&tickers=false&community_data=false"
            "&developer_data=false&sparkline=true")
+
+def _coin_detail(coin_id):
+    return cg(f"/coins/{coin_id}" + _COIN_Q)
+
+def _resolve_coin(raw):
+    """Ticker, mint address, name, or coin id -> CoinGecko coin detail.
+    Mint goes through CoinGecko's contract endpoint; an unknown id falls
+    back to CoinGecko search with exact-symbol match preferred."""
+    q = (raw or "").strip().lstrip("$")
+    if MINT_RE.match(q):  # Solana mint address pasted by the judge
+        return cg(f"/coins/solana/contract/{q}" + _COIN_Q)
+    coin_id = re.sub(r"[^a-z0-9\-]", "", q.lower())[:80] or "solana"
+    coin_id = ALIASES.get(coin_id, coin_id)
+    try:
+        return _coin_detail(coin_id)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+    found = (cg(f"/search?query={urllib.parse.quote(q)}") or {}).get("coins") or []
+    if not found:
+        raise RuntimeError(f"No CoinGecko coin matches \u201c{q}\u201d — try a ticker like JUP, "
+                           "a Solana mint address, or a coin id like bonk.")
+    exact = [c for c in found if (c.get("symbol") or "").lower() == q.lower()]
+    pool = exact or found
+    pool.sort(key=lambda c: c.get("market_cap_rank") or 10**9)
+    return _coin_detail(pool[0]["id"])
+
+# Broad buckets make useless comparables; specific categories win.
+_BROAD = ("ecosystem", "index", "made in usa", "governance")
+_PREFERRED = ("solana meme", "dex aggregator", "dog-themed", "cat-themed", "meme",
+              "decentralized exchange", "perpetuals", "launchpad", "oracle",
+              "liquid staking", "lending", "stablecoin")
+
+def _comparables(coin_id, cats):
+    """Same-category peers via CoinGecko's real category_id mapping
+    (display name 'Meme' is category_id 'meme-token', 'Solana Meme' is
+    'solana-meme-coins' — slugifying the name silently returned [])."""
+    try:
+        listing = cg("/coins/categories/list")
+        by_name = {c["name"]: c["category_id"] for c in listing}
+    except Exception:
+        return [], ""
+    def score(name):
+        low = name.lower()
+        if any(b in low for b in _BROAD):
+            return 99
+        for i, pref in enumerate(_PREFERRED):
+            if pref in low:
+                return i
+        return 50
+    for name in sorted([c for c in cats if c in by_name], key=score)[:3]:
+        if score(name) == 99:
+            continue
+        try:
+            rows = cg("/coins/markets?vs_currency=usd&category="
+                      + urllib.parse.quote(by_name[name])
+                      + "&order=market_cap_desc&per_page=6&page=1")
+        except Exception:
+            continue
+        peers = [{"id": r["id"], "symbol": r["symbol"], "price_usd": r["current_price"],
+                  "market_cap": r["market_cap"],
+                  "change_24h": r.get("price_change_percentage_24h")}
+                 for r in rows if r["id"] != coin_id][:5]
+        if peers:
+            return peers, name
+    return [], ""
+
+def analyze(raw):
+    d = _resolve_coin(raw)
+    coin_id = d["id"]
     md = d["market_data"]
     market = {
         "price_usd": md["current_price"]["usd"],
@@ -184,19 +287,7 @@ def analyze(coin_id):
         except Exception as e:  # honest partial result, never fabricated
             onchain_error = str(e)
     cats = d.get("categories") or []
-    comparables = []
-    # Same-category comparables from CoinGecko markets (best effort).
-    try:
-        pick = next((c for c in cats if "meme" in c.lower()), cats[-1] if cats else "")
-        slug = re.sub(r"[^a-z0-9]+", "-", pick.lower()).strip("-") if pick else ""
-        if slug:
-            rows = cg(f"/coins/markets?vs_currency=usd&category={urllib.parse.quote(slug)}"
-                      "&order=market_cap_desc&per_page=6&page=1")
-            comparables = [{"id": r["id"], "symbol": r["symbol"], "price_usd": r["current_price"],
-                            "market_cap": r["market_cap"], "change_24h": r.get("price_change_percentage_24h")}
-                           for r in rows if r["id"] != coin_id][:5]
-    except Exception:
-        comparables = []
+    comparables, comparables_category = _comparables(coin_id, cats)
     flags = risk_flags(market, onchain)
     verdict = ("CAUTION" if any(f["level"] == "risk" for f in flags)
                else "WATCH" if any(f["level"] == "watch" for f in flags) else "CLEAN CHECKS")
@@ -223,6 +314,7 @@ def analyze(coin_id):
                  "categories": cats[:4], "rank": d.get("market_cap_rank"), "image": (d.get("image") or {}).get("large", "")},
         "market": market, "solana_mint": mint, "onchain": onchain,
         "onchain_error": onchain_error, "comparables": comparables,
+        "comparables_category": comparables_category,
         "flags": flags, "verdict": verdict, "memo": memo,
         "sources": ["CoinGecko API /coins/{id} + /coins/markets",
                     "Solana mainnet RPC" if onchain else "Solana RPC not reached / no mint"],
@@ -314,12 +406,12 @@ footer{color:#808a9d;margin-top:30px;font-size:13px;line-height:1.7;overflow-wra
 <p class="sub">Live CoinGecko market data plus a direct Solana onchain read — mint and freeze
 authority, supply, holder concentration. Every number traceable to its source.</p>
 <div class="bar"><form class="search" id="f">
-<input id="c" value="bonk" aria-label="CoinGecko coin id" autocomplete="off" spellcheck="false">
+<input id="c" value="bonk" placeholder="Ticker, mint address, or coin id — e.g. JUP" aria-label="Ticker, Solana mint address, or CoinGecko coin id" autocomplete="off" spellcheck="false">
 <button type="submit">Analyze</button></form></div>
 <div class="chips"><span>Trending:</span>
-<button data-c="bonk">BONK</button><button data-c="jupiter-exchange-solana">JUP</button>
-<button data-c="pyth-network">PYTH</button><button data-c="dogwifcoin">WIF</button>
-<button data-c="solana">SOL</button></div>
+<button data-c="BONK">BONK</button><button data-c="JUP">JUP</button>
+<button data-c="PYTH">PYTH</button><button data-c="WIF">WIF</button>
+<button data-c="SOL">SOL</button></div>
 <div id="out"></div>
 <footer>Market data by <a href="https://www.coingecko.com" target="_blank" rel="noopener">CoinGecko</a> ·
 Onchain reads from Solana mainnet RPC · Not financial advice. A clean check is not a buy signal.</footer>
@@ -370,9 +462,13 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
    <div class="stat"><dt>Onchain Supply</dt><dd>${num(o.supply_ui)}</dd></div>
    <div class="stat"><dt>Top 5 Holders Share</dt><dd>${o.top5_share_pct==null?'Not returned by RPC':o.top5_share_pct+'%'}</dd></div>
   </dl>
+  ${(o.top_holders||[]).length?`<div class="tblwrap"><table>
+   <tr><th>Largest token accounts</th><th>Balance</th><th>Share</th></tr>
+   ${o.top_holders.map(h=>`<tr><td class="mono">${esc(h.account.slice(0,6))}…${esc(h.account.slice(-6))}</td>
+   <td>${num(h.ui_amount)}</td><td>${h.share_pct==null?'—':h.share_pct+'%'}</td></tr>`).join('')}</table></div>`:''}
   <p class="note" style="margin:14px 0 0"><a href="${esc(o.explorer)}" target="_blank" rel="noopener">View mint on Solscan ↗</a></p></section>`
  :`<section class="card"><h2>Solana onchain</h2><p class="note">${x.solana_mint?'RPC check failed honestly: '+esc(x.onchain_error||''):'CoinGecko lists no Solana mint for this coin, so no onchain check was possible.'}</p></section>`}
- <section class="card"><h2>Same-category comparables</h2>
+ <section class="card"><h2>Same-category comparables${x.comparables_category?` — ${esc(x.comparables_category)}`:``}</h2>
   ${x.comparables.length?`<div class="tblwrap"><table>
    <tr><th>Coin</th><th>Price</th><th>24h</th><th>Market Cap</th></tr>
    ${x.comparables.map(k=>`<tr><td>${esc(k.symbol.toUpperCase())}</td><td>${fmt(k.price_usd,6)}</td>
@@ -381,7 +477,7 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
   :'<p class="note">No same-category comparables were returned by CoinGecko this run.</p>'}
  </section>
  <section class="card"><h2>Sources</h2><p class="src">${x.sources.map(esc).join('<br>')}<br>${esc(x.attribution)}</p></section>`;
- }catch(e){out.innerHTML=`<div class="card err">Could not analyze “${esc(id)}”: ${esc(e.message)} Try a CoinGecko coin id like <b>bonk</b>.</div>`}}
+ }catch(e){out.innerHTML=`<div class="card err">Could not analyze “${esc(id)}”: ${esc(e.message)} Try a ticker like <b>JUP</b>, a Solana mint address, or a coin id like <b>bonk</b>.</div>`}}
 document.getElementById('f').onsubmit=e=>{e.preventDefault();run(c.value.trim())};
 document.querySelectorAll('.chips button').forEach(b=>b.onclick=()=>{c.value=b.dataset.c;run(b.dataset.c)});
 run('bonk');

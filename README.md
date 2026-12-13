@@ -3,7 +3,7 @@
 Superteam Earn · Long Tail: AI Agents with CoinGecko Data.
 Built during the hackathon window (from 1 Dec 2026).
 
-Type a token. The agent pulls live CoinGecko market data, resolves the
+Type a ticker (JUP), a Solana mint address, or a CoinGecko coin id. The agent pulls live CoinGecko market data, resolves the
 Solana mint from CoinGecko platforms, then reads that mint directly from
 Solana mainnet — supply, mint/freeze authority, holder concentration —
 and writes a short memo where every figure is traceable to its source.
@@ -24,7 +24,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 9 tests
+python3 -m unittest -v # 14 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):

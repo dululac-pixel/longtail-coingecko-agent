@@ -70,3 +70,59 @@ class CacheRetry(unittest.TestCase):
                 app.cg("/w")
 
 if __name__=="__main__": unittest.main()
+
+class ResolveAndPeers(unittest.TestCase):
+    def _cg(self, calls):
+        def fake(path):
+            calls.append(path)
+            if path.startswith("/coins/categories/list"):
+                return [{"category_id":"solana-meme-coins","name":"Solana Meme"},
+                        {"category_id":"meme-token","name":"Meme"},
+                        {"category_id":"solana-ecosystem","name":"Solana Ecosystem"}]
+            if "category=solana-meme-coins" in path:
+                return [{"id":"dogwifcoin","symbol":"wif","current_price":1.0,
+                         "market_cap":10,"price_change_percentage_24h":1.0},
+                        {"id":"bonk","symbol":"bonk","current_price":1.0,
+                         "market_cap":9,"price_change_percentage_24h":1.0}]
+            if path.startswith("/search"):
+                return {"coins":[{"id":"jupiter-exchange-solana","symbol":"JUP","market_cap_rank":80},
+                                  {"id":"jup","symbol":"JUPX","market_cap_rank":1}]}
+            return dict(COIN, categories=["Solana Ecosystem","Meme","Solana Meme"])
+        return fake
+    def test_ticker_alias_jup(self):
+        calls=[]
+        with patch.object(app,"cg",side_effect=self._cg(calls)), patch.object(app,"solana_onchain",return_value=ONCHAIN):
+            app.analyze("JUP")
+        self.assertTrue(calls[0].startswith("/coins/jupiter-exchange-solana"))
+    def test_mint_address_contract_endpoint(self):
+        calls=[]
+        with patch.object(app,"cg",side_effect=self._cg(calls)), patch.object(app,"solana_onchain",return_value=ONCHAIN):
+            app.analyze("DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263")
+        self.assertTrue(calls[0].startswith("/coins/solana/contract/DezXAZ"))
+    def test_unknown_ticker_search_exact_symbol(self):
+        import urllib.error
+        calls=[]; base=self._cg(calls)
+        def fake(path):
+            if path.startswith("/coins/zzz"): raise urllib.error.HTTPError("u",404,"nf",{},None)
+            return base(path)
+        with patch.object(app,"cg",side_effect=fake), patch.object(app,"solana_onchain",return_value=ONCHAIN):
+            app.analyze("ZZZ")
+        self.assertTrue(any(c.startswith("/search?query=ZZZ") for c in calls))
+    def test_comparables_real_category_id(self):
+        calls=[]
+        with patch.object(app,"cg",side_effect=self._cg(calls)), patch.object(app,"solana_onchain",return_value=ONCHAIN):
+            x=app.analyze("bonk")
+        self.assertEqual(x["comparables_category"],"Solana Meme")
+        self.assertEqual([c["id"] for c in x["comparables"]],["dogwifcoin"])
+    def test_holder_pool_fallback_and_cache(self):
+        app._HOLDER_CACHE.clear()
+        seen=[]
+        def fake_rpc(method,params,urls=None,**kw):
+            seen.append(urls)
+            return {"value":[{"address":"A"*44,"uiAmount":5.0}]}
+        with patch.object(app,"rpc",side_effect=fake_rpc):
+            out=app._largest_accounts("MintX"); out2=app._largest_accounts("MintX")
+        self.assertEqual(len(out["value"]),1)
+        self.assertIn(["https://rpc.magicblock.app/mainnet"], seen)
+        n=len(seen); app._largest_accounts("MintX")
+        self.assertEqual(len(seen),n)  # second call served from cache
