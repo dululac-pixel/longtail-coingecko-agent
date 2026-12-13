@@ -17,6 +17,14 @@ RPCS = [u for u in [os.getenv("SOLANA_RPC_URL",""),
         "https://solana-mainnet.gateway.tatum.io"] if u]
 KEY = os.getenv("COINGECKO_API_KEY", "")
 
+def fmt_price(v):
+    """Human price, never scientific notation (BONK $0.00000188, not $1.88e-06)."""
+    if v is None: return "—"
+    v=float(v)
+    if abs(v)>=1: return f"{v:,.2f}"
+    if abs(v)>=0.01: return f"{v:.4f}".rstrip("0").rstrip(".")
+    return f"{v:.10f}".rstrip("0").rstrip(".")
+
 def _open(req, timeout=20):
     # ProxyHandler() with no args honours env proxies in hosted envs;
     # locally it is a no-op. Never print headers (key stays secret).
@@ -204,7 +212,7 @@ def analyze(coin_id):
     else:
         chain_txt = f"Solana RPC check failed honestly: {onchain_error}. "
     memo = (
-        f"{d['name']} ({d['symbol'].upper()}) trades at ${market['price_usd']:,.6g} "
+        f"{d['name']} ({d['symbol'].upper()}) trades at ${fmt_price(market['price_usd'])} "
         f"({market['change_24h']:+.2f}% in 24h) with a ${market['market_cap']:,.0f} market cap "
         f"and ${market['volume_24h']:,.0f} of 24h volume — all CoinGecko live figures. "
         + chain_txt
@@ -239,7 +247,7 @@ button{background:linear-gradient(90deg,#00e5ff,#ff00c8);border:0;color:#04121a;
 .card{background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.11);border-radius:24px;padding:24px;margin-top:18px;backdrop-filter:blur(10px)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:14px}.stat{min-width:0}
 .stat b{display:block;font-size:clamp(18px,2.4vw,26px);margin-top:6px;overflow-wrap:anywhere}.stat span{color:#8fb2c9;font-size:13px}
-.verdict{font-size:clamp(22px,7vw,30px);font-weight:900;overflow-wrap:anywhere;line-height:1.2}.memo{overflow-wrap:anywhere;line-height:1.65;color:#d7ecfa;font-size:17px}
+.verdict{font-size:clamp(22px,7vw,30px);font-weight:900;overflow-wrap:anywhere;line-height:1.2}.memo{overflow-wrap:anywhere;word-break:break-word;max-width:100%;line-height:1.65;color:#d7ecfa;font-size:17px}
 .flag{padding:12px 16px;border-radius:14px;margin:9px 0;background:rgba(255,190,0,.10);border:1px solid rgba(255,190,0,.35)}
 .flag.risk{background:rgba(255,60,90,.12);border-color:rgba(255,60,90,.45)}
 .flag.ok{background:rgba(0,255,170,.10);border-color:rgba(0,255,170,.4)}
@@ -263,7 +271,7 @@ Solana mint onchain — supply, authorities, holder concentration. Every number 
 Solana mainnet RPC · Not financial advice. A clean check is not a buy signal.</footer>
 </main><script>
 const out=document.getElementById('out'),c=document.getElementById('c');
-const fmt=(n,d=2)=>{if(n==null)return '—';const v=Math.abs(n)<0.01?Number(n).toPrecision(3):Number(n).toLocaleString(undefined,{maximumFractionDigits:d});return '$'+v};
+const fmt=(n,d=2)=>{if(n==null)return '—';const v=Math.abs(n)<0.01?Number(n).toFixed(10).replace(/0+$/,'').replace(/\.$/,''):Number(n).toLocaleString(undefined,{maximumFractionDigits:d});return '$'+v};
 async function run(id){out.innerHTML='<div class="card">Agent gathering CoinGecko + Solana data…</div>';
  try{const r=await fetch('/api/'+encodeURIComponent(id));const x=await r.json();
  if(x.error)throw new Error(x.error);const m=x.market,o=x.onchain;

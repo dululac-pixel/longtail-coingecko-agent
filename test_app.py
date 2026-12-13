@@ -19,6 +19,10 @@ class T(unittest.TestCase):
             x=app.analyze("bonk")
         self.assertEqual(x["verdict"],"CLEAN CHECKS")
         self.assertIn("CoinGecko",x["memo"]); self.assertIn("revoked",x["memo"])
+    def test_fmt_price_no_scientific(self):
+        self.assertEqual(app.fmt_price(1.88e-06),"0.00000188")
+        self.assertNotIn("e-",app.fmt_price(1.88e-06))
+        self.assertEqual(app.fmt_price(1234.5),"1,234.50")
     def test_live_mint_authority_is_risk(self):
         bad=dict(ONCHAIN,mint_authority="SomeKey")
         with patch.object(app,"cg",side_effect=[COIN,[]]), patch.object(app,"solana_onchain",return_value=bad):
