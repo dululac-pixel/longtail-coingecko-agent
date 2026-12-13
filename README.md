@@ -25,7 +25,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 28 tests
+python3 -m unittest -v # 33 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):
@@ -81,6 +81,34 @@ CoinGecko data is the core of the product:
   volume and wide spreads are risk flags).
 - Coin detail depth at no extra call: 14d/30d change, ATH distance,
   24h range, sentiment votes, and watchlist count.
+- **CoinGecko MCP server** (official, keyless remote
+  `https://mcp.api.coingecko.com/mcp`, Streamable HTTP JSON-RPC —
+  docs.coingecko.com/ai-integration/mcp-server): the agent is a real
+  MCP client. Per mint it opens a session (`initialize` →
+  `notifications/initialized` → `tools/call`) and calls the MCP
+  `execute` tool once with three onchain methods in a single call —
+  `onchain.networks.tokens.info.get` (GT Score + score details,
+  verified flag, honeypot flag, developer holding %, holder count and
+  distribution), `onchain.networks.tokens.topHolders.get` (top-10
+  holders with labels, share and USD value), and
+  `onchain.networks.tokens.holdersChart.get` (30d holder-count trend).
+  Results are cached 30 min, single-flight, and best-effort: an MCP
+  failure is stated in the memo and never kills the analysis. Low GT
+  Score, a honeypot flag, top-10 concentration over 70%, developer
+  holding over 10%, and a holder-count drop over 10% in 30d are risk
+  flags. The keyed MCP server needs a browser OAuth flow, so this
+  headless agent uses the keyless server (shared rate limits — hence
+  the cache); `COINGECKO_MCP_URL` overrides the endpoint and
+  `COINGECKO_MCP=0` disables the leg.
+- **CoinGecko Agent Skill** (official `coingecko/skills` package,
+  docs.coingecko.com/ai-integration/agent-skill): a knowledge package
+  for coding agents, not a runtime dependency. It was applied during
+  development — endpoint/parameter choices read from the live docs,
+  plan-correct host + auth header, keyless onchain via GeckoTerminal,
+  and no market figure ever stated from memory. To use it with a
+  coding agent on this repo: `npx skills add coingecko/skills -g -y`.
+  `.mcp.json` in this repo wires MCP-compatible coding agents to the
+  CoinGecko MCP server and the CoinGecko Docs MCP.
 - GeckoTerminal (CoinGecko's onchain DEX data):
   `GET /networks/solana/tokens/{mint}` for total pool reserve and
   `GET /networks/solana/tokens/{mint}/pools` for the deepest DEX pools
@@ -126,6 +154,9 @@ lists:
 - Market depth is best-effort per leg: if CoinGecko rate-limits
   `market_chart` or `tickers` for a token outside cache, that card
   says so honestly and the rest of the analysis still stands.
+- MCP depth uses the keyless MCP server with shared rate limits, so
+  it can occasionally be unavailable; the card and memo say so.
+  Honeypot status is often "unknown" upstream and is shown as such.
 - Coins with no Solana mint in CoinGecko get a market memo only, and
   the agent says no onchain check was possible.
 

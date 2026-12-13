@@ -25,6 +25,11 @@ def cg_auth(plan):
     return "https://api.coingecko.com/api/v3", "x-cg-demo-api-key"
 CG, CG_HEADER = cg_auth(PLAN)
 GT = "https://api.geckoterminal.com/api/v2"  # CoinGecko's onchain DEX data
+# CoinGecko MCP (docs.coingecko.com/ai-integration/mcp-server): the free
+# keyless remote server is Streamable HTTP JSON-RPC with shared rate
+# limits; the keyed server needs a browser OAuth flow, so a headless
+# hosted agent uses keyless MCP (cached 30 min) unless overridden.
+MCP_URL = os.getenv("COINGECKO_MCP_URL", "https://mcp.api.coingecko.com/mcp")
 RPCS = [u for u in [os.getenv("SOLANA_RPC_URL",""),
         "https://api.mainnet-beta.solana.com",
         "https://solana-mainnet.gateway.tatum.io"] if u]
@@ -227,7 +232,7 @@ def _solana_onchain_live(mint):
         "explorer": f"https://solscan.io/token/{mint}",
     }
 
-def risk_flags(m, onchain, liquidity=None, depth=None):
+def risk_flags(m, onchain, liquidity=None, depth=None, mcp=None):
     flags = []
     mcap, vol = m.get("market_cap") or 0, m.get("volume_24h") or 0
     fdv = m.get("fully_diluted_valuation") or 0
@@ -262,6 +267,17 @@ def risk_flags(m, onchain, liquidity=None, depth=None):
             flags.append({"level": "watch", "text": f"Exchange volume is concentrated: top market is {tick['top_market_share_pct']:.0f}% of reported ticker volume (CoinGecko tickers)."})
         if tick.get("median_spread_pct") is not None and tick["median_spread_pct"] > 2:
             flags.append({"level": "watch", "text": f"Wide median bid-ask spread {tick['median_spread_pct']:.2f}% across top markets (CoinGecko tickers)."})
+    if mcp:
+        if mcp.get("is_honeypot") is True:
+            flags.append({"level": "risk", "text": "CoinGecko MCP token info flags this token as a honeypot."})
+        if mcp.get("gt_score") is not None and mcp["gt_score"] < 40:
+            flags.append({"level": "watch", "text": f"Low GeckoTerminal GT Score {mcp['gt_score']:.0f}/100 (CoinGecko MCP token info)."})
+        if mcp.get("top10_share_pct") is not None and mcp["top10_share_pct"] > 70:
+            flags.append({"level": "watch", "text": f"Top 10 holders hold {mcp['top10_share_pct']:.0f}% of supply (CoinGecko MCP top holders)."})
+        if mcp.get("developer_holding_pct") is not None and mcp["developer_holding_pct"] > 10:
+            flags.append({"level": "watch", "text": f"Developer wallet holds {mcp['developer_holding_pct']:.1f}% of supply (CoinGecko MCP token info)."})
+        if mcp.get("holders_trend_30d_pct") is not None and mcp["holders_trend_30d_pct"] < -10:
+            flags.append({"level": "watch", "text": f"Holder count fell {abs(mcp['holders_trend_30d_pct']):.0f}% in 30d (CoinGecko MCP holders chart)."})
     if not flags:
         flags.append({"level": "ok", "text": "No red flag from these checks. That is not a buy signal."})
     return flags
@@ -402,6 +418,126 @@ def market_depth(coin_id):
     out["errors"] = errors
     return out
 
+# --- CoinGecko MCP depth ----------------------------------------------------
+# One MCP session per mint (initialize -> notifications/initialized ->
+# tools/call execute), cached 30 min and single-flight: the keyless MCP
+# server has shared rate limits, so the agent never bursts it. The
+# execute code is fixed; only the validated mint is interpolated.
+_MCP_CACHE = {}
+_MCP_LOCK = threading.Lock()
+
+def _mcp_parse(body):
+    """Streamable HTTP reply: SSE `data:` lines or plain JSON."""
+    payload = None
+    for line in body.splitlines():
+        if line.startswith("data:"):
+            payload = json.loads(line[5:].strip())
+    if payload is None:
+        payload = json.loads(body)
+    if payload.get("error"):
+        raise RuntimeError(f"CoinGecko MCP error: {payload['error']}")
+    return payload.get("result") or {}
+
+def _mcp_post(payload, session=None, timeout=45):
+    h = {"Content-Type": "application/json",
+         "Accept": "application/json, text/event-stream",
+         "User-Agent": "LongTailAgent/1.0"}
+    if session:
+        h["Mcp-Session-Id"] = session
+    req = urllib.request.Request(MCP_URL, data=json.dumps(payload).encode(), headers=h)
+    with _open(req, timeout=timeout) as r:
+        body = r.read().decode("utf-8", "replace")
+        return r.headers.get("Mcp-Session-Id") or session, body
+
+def _mcp_execute(code):
+    session, body = _mcp_post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                   "clientInfo": {"name": "longtail", "version": "1.0"}}})
+    _mcp_parse(body)
+    _mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, session)
+    _, body = _mcp_post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "execute", "arguments": {
+            "code": code,
+            "intent": "LongTail Solana token due-diligence depth"}}}, session)
+    result = _mcp_parse(body)
+    text = "".join(c.get("text", "") for c in result.get("content") or []
+                   if c.get("type") == "text")
+    if result.get("isError"):
+        raise RuntimeError("CoinGecko MCP execute error: " + text[:300])
+    return json.loads(text).get("result")
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+def mcp_depth(mint):
+    """Onchain depth only the CoinGecko MCP execute tool reaches in one
+    call: token info (GT Score, verified, honeypot, developer holding,
+    holder count + distribution), top-10 holders with labels, and the
+    30d holders chart. Best-effort: caller records failure honestly."""
+    if os.getenv("COINGECKO_MCP", "1") == "0":
+        raise RuntimeError("CoinGecko MCP disabled by COINGECKO_MCP=0")
+    if not MINT_RE.match(mint or ""):
+        raise RuntimeError("CoinGecko MCP depth needs a valid Solana mint")
+    hit = _MCP_CACHE.get(mint)
+    if hit and time.time() - hit[0] < 1800:
+        return hit[1]
+    with _MCP_LOCK:
+        hit = _MCP_CACHE.get(mint)
+        if hit and time.time() - hit[0] < 1800:
+            return hit[1]
+        code = f"""
+async function run(client) {{
+  const info = await client.onchain.networks.tokens.info.get('{mint}', {{ network: 'solana' }});
+  const a: Record<string, any> = info.data?.attributes ?? {{}};
+  const holders = await client.onchain.networks.tokens.topHolders.get('{mint}', {{ network: 'solana', holders: '10' }});
+  const chart = await client.onchain.networks.tokens.holdersChart.get('{mint}', {{ network: 'solana', days: '30' }});
+  return {{
+    gt_score: a.gt_score ?? null, gt_score_details: a.gt_score_details ?? null,
+    gt_verified: a.gt_verified ?? null, is_honeypot: a.is_honeypot ?? null,
+    developer_holding_percentage: a.developer_holding_percentage ?? null,
+    holders: a.holders ?? null,
+    top_holders: holders.data?.attributes?.holders ?? [],
+    holders_chart: chart.data?.attributes?.token_holders_list ?? []
+  }};
+}}
+"""
+        raw = _mcp_execute(code) or {}
+        holders = raw.get("holders") or {}
+        dist = holders.get("distribution_percentage") or {}
+        top = [{"rank": h.get("rank"), "address": h.get("address", ""),
+                "label": h.get("label"),
+                "share_pct": _num(h.get("percentage")),
+                "value_usd": _num(h.get("value"))}
+               for h in raw.get("top_holders") or []]
+        series = [(str(t), _num(v)) for t, v in raw.get("holders_chart") or []
+                  if _num(v) is not None]
+        trend = (round(100 * (series[-1][1] / series[0][1] - 1), 2)
+                 if len(series) > 1 and series[0][1] else None)
+        honeypot = raw.get("is_honeypot")
+        out = {
+            "gt_score": _num(raw.get("gt_score")),
+            "gt_score_details": raw.get("gt_score_details"),
+            "gt_verified": raw.get("gt_verified"),
+            "is_honeypot": True if honeypot is True or honeypot == "yes" else
+                           False if honeypot is False or honeypot == "no" else None,
+            "developer_holding_pct": _num(raw.get("developer_holding_percentage")),
+            "holders_count": holders.get("count"),
+            "holders_distribution_pct": {k: _num(v) for k, v in dist.items()},
+            "holders_updated_at": holders.get("last_updated"),
+            "top_holders": top,
+            "top10_share_pct": round(sum(h["share_pct"] or 0 for h in top), 2) if top else None,
+            "holders_chart_points": len(series),
+            "holders_trend_30d_pct": trend,
+            "source": "CoinGecko MCP execute: onchain.networks.tokens.info.get + "
+                      "topHolders.get + holdersChart.get (solana)",
+            "server": MCP_URL,
+        }
+        _MCP_CACHE[mint] = (time.time(), out)
+        return out
+
 def analyze(raw):
     d = _resolve_coin(raw)
     coin_id = d["id"]
@@ -442,7 +578,13 @@ def analyze(raw):
         except Exception as e:  # honest partial result, never fabricated
             liquidity_error = str(e)
     depth = market_depth(coin_id)
-    flags = risk_flags(market, onchain, liquidity, depth)
+    mcp, mcp_error = None, None
+    if mint:
+        try:
+            mcp = mcp_depth(mint)
+        except Exception as e:  # honest partial result, never fabricated
+            mcp_error = str(e)
+    flags = risk_flags(market, onchain, liquidity, depth, mcp)
     verdict = ("CAUTION" if any(f["level"] == "risk" for f in flags)
                else "WATCH" if any(f["level"] == "watch" for f in flags) else "CLEAN CHECKS")
     cg_url = f"https://www.coingecko.com/en/coins/{coin_id}"
@@ -496,6 +638,21 @@ def analyze(raw):
         if tick.get("median_spread_pct") is not None:
             seg.append((f", median spread {tick['median_spread_pct']:.2f}%", None))
         seg.append((". ", None))
+    if mcp:
+        seg.append(("CoinGecko MCP onchain depth: ", None))
+        bits = []
+        if mcp.get("gt_score") is not None:
+            bits.append(f"GT Score {mcp['gt_score']:.0f}/100")
+        if mcp.get("holders_count") is not None:
+            bits.append(f"{mcp['holders_count']:,} holders")
+        if mcp.get("top10_share_pct") is not None:
+            bits.append(f"top 10 hold {mcp['top10_share_pct']:.1f}%")
+        if mcp.get("holders_trend_30d_pct") is not None:
+            bits.append(f"holders {mcp['holders_trend_30d_pct']:+.1f}% in 30d")
+        seg.append((", ".join(bits), "https://docs.coingecko.com/ai-integration/mcp-server"))
+        seg.append((". ", None))
+    elif mint:
+        seg.append(("CoinGecko MCP depth was not returned this run. ", None))
     seg.append(("Flags: " + " ".join(f["text"] for f in flags), None))
     memo = "".join(t for t, _ in seg)
     memo_html = "".join(
@@ -508,11 +665,13 @@ def analyze(raw):
         "onchain_error": onchain_error, "comparables": comparables,
         "comparables_category": comparables_category,
         "liquidity": liquidity, "liquidity_error": liquidity_error,
-        "depth": depth,
+        "depth": depth, "mcp": mcp, "mcp_error": mcp_error,
         "flags": flags, "verdict": verdict, "memo": memo, "memo_html": memo_html,
         "sources": ["CoinGecko API /coins/{id}, /coins/markets, /coins/categories/list, "
                     "/search, /coins/solana/contract/{mint}, /coins/{id}/market_chart, /coins/{id}/tickers",
                     "GeckoTerminal API /networks/solana/tokens/{mint} + /pools (DEX liquidity)",
+                    "CoinGecko MCP server (keyless Streamable HTTP) execute tool: "
+                    "onchain token info + top holders + holders chart",
                     "Solana mainnet RPC" if onchain else "Solana RPC not reached / no mint"],
         "attribution": "Data powered by CoinGecko",
     }
@@ -821,6 +980,21 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
    <td>${esc(k.pair)}</td><td>${fmt(k.volume_24h_usd,0)}</td><td>${esc(k.trust_score||'—')}</td>
    <td>${k.spread_pct==null?'—':Number(k.spread_pct).toFixed(2)+'%'}</td></tr>`).join('')}</table></div>`
   :'<p class="note">Exchange ticker depth was not returned by CoinGecko this run.</p>'}
+ </section>
+ <section class="card"><h2>CoinGecko MCP onchain depth</h2>
+  ${x.mcp?`<dl class="stats">
+   <div class="stat"><dt>GT Score (token info)</dt><dd>${x.mcp.gt_score==null?'—':x.mcp.gt_score.toFixed(0)+' / 100'}${x.mcp.gt_verified?' · verified':''}</dd></div>
+   <div class="stat"><dt>Holders</dt><dd>${num(x.mcp.holders_count)}${x.mcp.holders_trend_30d_pct==null?'':' ('+(x.mcp.holders_trend_30d_pct>=0?'+':'')+x.mcp.holders_trend_30d_pct.toFixed(1)+'% in 30d)'}</dd></div>
+   <div class="stat"><dt>Top 10 Holders Share</dt><dd>${x.mcp.top10_share_pct==null?'—':x.mcp.top10_share_pct.toFixed(1)+'%'}</dd></div>
+   <div class="stat"><dt>Developer Holding</dt><dd>${x.mcp.developer_holding_pct==null?'—':x.mcp.developer_holding_pct.toFixed(1)+'%'}</dd></div>
+   <div class="stat"><dt>Honeypot Flag</dt><dd>${x.mcp.is_honeypot===true?'YES':x.mcp.is_honeypot===false?'No':'Unknown'}</dd></div>
+  </dl>
+  ${(x.mcp.top_holders||[]).length?`<div class="tblwrap"><table>
+   <tr><th>Top holders (MCP)</th><th>Label</th><th>Share</th><th>Value</th></tr>
+   ${x.mcp.top_holders.map(h=>`<tr><td class="mono">${esc((h.address||'').slice(0,6))}…${esc((h.address||'').slice(-6))}</td>
+   <td>${esc(h.label||'—')}</td><td>${h.share_pct==null?'—':h.share_pct.toFixed(2)+'%'}</td><td>${fmt(h.value_usd,0)}</td></tr>`).join('')}</table></div>`:''}
+  <p class="note" style="margin:14px 0 0">Via the CoinGecko MCP <b>execute</b> tool (token info + top holders + holders chart), cached 30 min.</p>`
+  :`<p class="note">${x.solana_mint?'CoinGecko MCP depth was not returned this run.':'No Solana mint, so no MCP onchain depth was possible.'}</p>`}
  </section>
  <section class="card"><h2>Same-category comparables${x.comparables_category?` — ${esc(x.comparables_category)}`:``}</h2>
   ${x.comparables.length?`<div class="tblwrap"><table>

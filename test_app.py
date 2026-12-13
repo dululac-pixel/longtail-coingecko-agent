@@ -15,6 +15,13 @@ LIQ = {"total_reserve_usd":20_000_000,"dex_volume_24h_usd":1_000_000,
  "pools_seen":3,"url":"https://www.geckoterminal.com/solana/tokens/x","source":"gt"}
 _real_dex_liquidity = app.dex_liquidity
 app.dex_liquidity = lambda mint: LIQ  # hermetic: no network in unit tests
+_real_mcp_depth = app.mcp_depth
+MCP = {"gt_score":59.3,"gt_verified":True,"is_honeypot":None,
+ "developer_holding_pct":0.0,"holders_count":1015298,
+ "holders_distribution_pct":{"top_10":40.36},"top_holders":[],
+ "top10_share_pct":40.36,"holders_chart_points":28,
+ "holders_trend_30d_pct":-1.15,"source":"mcp","server":"https://mcp.api.coingecko.com/mcp"}
+app.mcp_depth = lambda mint: MCP  # hermetic: no MCP network in unit tests
 ONCHAIN = {"mint":"DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263","decimals":5,
  "mint_authority":None,"freeze_authority":None,"supply_ui":1000,"top_holders":[],
  "top5_share_pct":30.0,"source":"rpc","explorer":"https://solscan.io/token/x"}
@@ -266,3 +273,59 @@ class CoinGeckoDepth(unittest.TestCase):
             x = _real_dex_liquidity("MintX")
         self.assertEqual(x["dex_txns_24h"]["buys"], 7)
         self.assertEqual(x["dex_txns_24h"]["sells"], 3)
+
+
+class CoinGeckoMCPDepth(unittest.TestCase):
+    def test_mcp_parse_sse_and_json(self):
+        self.assertEqual(app._mcp_parse('event: message\ndata: {"result":{"ok":1}}'), {"ok":1})
+        self.assertEqual(app._mcp_parse('{"result":{"ok":2}}'), {"ok":2})
+        with self.assertRaisesRegex(RuntimeError, "MCP error"):
+            app._mcp_parse('data: {"error":{"code":-1}}')
+    def test_mcp_depth_normalizes_and_caches(self):
+        app._MCP_CACHE.clear()
+        raw = {"gt_score": 59.32, "gt_verified": True, "is_honeypot": "unknown",
+               "developer_holding_percentage": "0.0",
+               "holders": {"count": 1015298,
+                           "distribution_percentage": {"top_10": "40.3601", "rest": "38.2004"},
+                           "last_updated": "2026-12-13T15:22:36Z"},
+               "top_holders": [{"rank": 1, "address": "A"*44, "label": None,
+                                "percentage": "10.6207", "value": "17689913.96"},
+                               {"rank": 2, "address": "B"*44, "label": "Wallet 3",
+                                "percentage": "9.4858", "value": "15799611.18"}],
+               "holders_chart": [["2026-11-14", 1027130], ["2026-12-13", 1015311]]}
+        mint = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+        with patch.object(app, "_mcp_execute", return_value=raw) as ex:
+            x = _real_mcp_depth(mint); y = _real_mcp_depth(mint)
+        self.assertEqual(ex.call_count, 1)  # second call from 30-min cache
+        self.assertIn("topHolders.get", ex.call_args.args[0])
+        self.assertEqual(x["holders_count"], 1015298)
+        self.assertAlmostEqual(x["top10_share_pct"], 20.11, places=2)
+        self.assertLess(x["holders_trend_30d_pct"], 0)
+        self.assertIsNone(x["is_honeypot"])  # unknown stays honest
+        self.assertIs(x, y)
+    def test_mcp_rejects_bad_mint_before_network(self):
+        with patch.object(app, "_mcp_execute") as ex:
+            with self.assertRaisesRegex(RuntimeError, "valid Solana mint"):
+                _real_mcp_depth("'; evil() //")
+        ex.assert_not_called()
+    def test_mcp_flags_and_memo_and_page(self):
+        bad = dict(MCP, gt_score=20.0, is_honeypot=True, top10_share_pct=85.0,
+                   developer_holding_pct=25.0, holders_trend_30d_pct=-30.0)
+        flags = app.risk_flags({"market_cap": 800_000_000, "volume_24h": 40_000_000,
+            "fully_diluted_valuation": 900_000_000, "change_24h": 1.0},
+            ONCHAIN, LIQ, None, bad)
+        texts = " ".join(f["text"] for f in flags)
+        for needle in ("honeypot", "GT Score", "Top 10 holders", "Developer wallet", "Holder count fell"):
+            self.assertIn(needle, texts)
+        with patch.object(app, "cg", side_effect=[COIN, []]), patch.object(app, "solana_onchain", return_value=ONCHAIN):
+            x = app.analyze("bonk")
+        self.assertIn("CoinGecko MCP onchain depth", x["memo"])
+        self.assertIn("1,015,298 holders", x["memo"])
+        self.assertTrue(any("CoinGecko MCP" in src for src in x["sources"]))
+        self.assertIn("CoinGecko MCP onchain depth", app.PAGE)
+    def test_mcp_failure_is_honest_not_fatal(self):
+        def boom(mint): raise RuntimeError("mcp down")
+        with patch.object(app, "cg", side_effect=[COIN, []]), patch.object(app, "solana_onchain", return_value=ONCHAIN), patch.object(app, "mcp_depth", side_effect=boom):
+            x = app.analyze("bonk")
+        self.assertIsNone(x["mcp"]); self.assertIn("mcp down", x["mcp_error"])
+        self.assertIn("MCP depth was not returned", x["memo"])
