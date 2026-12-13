@@ -11,7 +11,7 @@ Risk flags cover thin turnover, FDV dilution overhang, sharp 24h moves,
 live mint/freeze authority, top-holder concentration, and thin DEX
 pool liquidity versus market cap.
 
-![LongTail agent on desktop — CoinGecko-style live price, 7d sparkline, market depth, DEX liquidity, Solana onchain checks, autonomous watch agent and grounded memo](superteam-coingecko-desktop.png)
+![LongTail agent on desktop — CoinGecko-style live price, 7d sparkline, market depth, DEX liquidity, Solana onchain checks, autonomous watch agent and grounded memo](superteam-coingecko-desktop-latest.png)
 
 <img src="superteam-coingecko-mobile-full.png" width="390" alt="LongTail agent on mobile — CoinGecko-style live price, market depth, DEX liquidity, Solana onchain checks, autonomous watch agent and grounded memo">
 
