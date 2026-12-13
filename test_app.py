@@ -160,7 +160,7 @@ class CacheRetry(unittest.TestCase):
 
 class ResolveAndPeers(unittest.TestCase):
     def _cg(self, calls):
-        def fake(path, ttl=None):
+        def fake(path, ttl=None, **kw):
             calls.append(path)
             if path.startswith("/coins/categories/list"):
                 return [{"category_id":"solana-meme-coins","name":"Solana Meme"},
@@ -313,7 +313,7 @@ class AutonomousAgent(unittest.TestCase):
 
 
 class CoinGeckoDepth(unittest.TestCase):
-    def _fake_cg(self, path, ttl=None):
+    def _fake_cg(self, path, ttl=None, **kw):
         if "market_chart" in path:
             return {"prices": [[i, 100.0 * (1.01 ** i)] for i in range(61)]}
         if "/tickers" in path:
@@ -340,7 +340,7 @@ class CoinGeckoDepth(unittest.TestCase):
         self.assertEqual(x["stale_or_anomaly_markets"], 1)
         self.assertEqual(x["top_markets"][0]["market"], "Binance")
     def test_depth_leg_failure_is_honest_not_fatal(self):
-        def boom(path, ttl=None): raise RuntimeError("rate-limiting")
+        def boom(path, ttl=None, **kw): raise RuntimeError("rate-limiting")
         with patch.object(app, "cg", side_effect=boom):
             x = app.market_depth("bonk")
         self.assertIsNone(x["chart_30d"]); self.assertIsNone(x["tickers"])
@@ -616,7 +616,11 @@ class BrandLogoAssets(unittest.TestCase):
         self.assertIn("On-chain data powered by", app.PAGE)
         self.assertIn('data-brand="coingecko"', app.PAGE)
         self.assertIn('data-brand="geckoterminal"', app.PAGE)
-        self.assertIn("/assets/'+b+'-logo.", app.PAGE)  # Brand Kit probe
+        # Logo src is resolved server-side (no client HEAD probes:
+        # they cost 4 requests on every page load for nothing).
+        self.assertIn("__CG_LOGO__", app.PAGE)
+        self.assertIn("__GT_LOGO__", app.PAGE)
+        self.assertNotIn("method:'HEAD'", app.PAGE)
         self.assertIn("utm_source=longtail&utm_medium=referral", app.PAGE)
 
 class ConvictionScore(unittest.TestCase):
@@ -878,3 +882,72 @@ class FiveFixes(unittest.TestCase):
         self.assertIn("GoPlus",x["memo"])
 
 if __name__=="__main__": unittest.main()
+
+
+class SmoothServing(unittest.TestCase):
+    """Bos 14 Dec 01:21: slower than before + errors. Root causes:
+    every click re-ran all legs; optional CoinGecko legs drained
+    the keyless limit and poisoned the cooldown for the next
+    token; scan/prewarm burst competed with visitors."""
+    def setUp(self):
+        app._RESULT_CACHE.clear()
+        app._cg_bucket_reset(); app._cg_set_background(False)
+        app._cg_cooldown_until[0] = 0.0
+    def test_result_cache_repeat_click_instant(self):
+        calls = []
+        def fake_analyze(q):
+            calls.append(q)
+            return {"coin": {"id": "bonk"}, "memo": "x"}
+        with patch.object(app, "analyze", side_effect=fake_analyze):
+            a = app.analyze_cached("BONK")
+            b = app.analyze_cached("bonk")
+        self.assertEqual(len(calls), 1)  # second click: no re-run
+        self.assertFalse(a["served_from_cache"])
+        self.assertTrue(b["served_from_cache"])
+    def test_result_cache_stale_serves_and_labels_age(self):
+        import time
+        app._RESULT_CACHE["bonk"] = (time.time() - 600,
+                                     {"coin": {"id": "bonk"}})
+        with patch.object(app, "_refresh_result") as refresh:
+            x = app.analyze_cached("BONK")
+        self.assertTrue(x["served_from_cache"])
+        self.assertGreaterEqual(x["cache_age_seconds"], 600)
+    def test_result_cache_error_falls_back_to_stale(self):
+        import time
+        app._RESULT_CACHE["bonk"] = (time.time() - 7200,
+                                     {"coin": {"id": "bonk"}})
+        with patch.object(app, "analyze",
+                          side_effect=RuntimeError("rate-limiting")):
+            x = app.analyze_cached("BONK")
+        self.assertEqual(x["coin"]["id"], "bonk")  # stale, not error
+    def test_optional_leg_defers_when_budget_low(self):
+        app._cg_tokens[0] = 1.0; app._cg_refill_at[0] = app.time.time()
+        with patch.object(app, "_cg_swr_refresh") as warm, \
+             patch.object(app, "_open") as o:
+            with self.assertRaises(app._CgDeferred):
+                app.cg("/coins/bonk/market_chart?vs_currency=usd&days=30",
+                       ttl=3600, optional=True)
+        warm.assert_called_once()      # filled in background instead
+        o.assert_not_called()          # no upstream burn, no 429 risk
+    def test_optional_leg_runs_when_budget_plentiful(self):
+        app._CACHE.pop("/opt-ok", None)
+        app._cg_tokens[0] = 6.0; app._cg_refill_at[0] = app.time.time()
+        import io, json as _json
+        body = io.BytesIO(_json.dumps({"ok": True}).encode())
+        body.__enter__ = lambda *a: body; body.__exit__ = lambda *a: False
+        with patch.object(app, "_open", return_value=body):
+            self.assertEqual(app.cg("/opt-ok", optional=True), {"ok": True})
+    def test_background_reserve_leaves_visitor_budget(self):
+        import threading
+        app._cg_tokens[0] = 3.0; app._cg_refill_at[0] = app.time.time()
+        done = []
+        t = threading.Thread(
+            target=lambda: (app._cg_acquire(True), done.append(1)),
+            daemon=True)
+        t.start(); t.join(timeout=0.5)
+        self.assertEqual(done, [])  # bg waits; 3 tokens stay for visitor
+    def test_frontend_no_blanking_race_or_logo_probes(self):
+        self.assertIn("AbortController", app.PAGE)
+        self.assertIn("pageCache", app.PAGE)
+        self.assertIn("setTimeout(discovery,2500)", app.PAGE)
+        self.assertNotIn("method:'HEAD'", app.PAGE)

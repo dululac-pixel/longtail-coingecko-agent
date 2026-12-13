@@ -35,7 +35,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 86 tests
+python3 -m unittest -v # 93 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):
@@ -61,13 +61,18 @@ every scan, and raises an alert whenever a verdict changes. Scans are
 sequential, gapped between tokens, and paced through the same
 cache/cooldown path as the UI: CoinGecko calls go through a token
 bucket matched to the plan (keyless access is IP-shared at roughly
-5 calls/min, so keyless gets a burst of 4 — one cold analysis —
-then a slow refill; a Demo key at 100 calls/min refills faster),
-recently-expired cache is served instantly and refreshed in the
-background (stale-while-revalidate), analysis legs run in parallel,
-the trending chips are prewarmed in the background, and visitors
-jump ahead of scan/prewarm for rate-limit tokens, so repeat and
-chip clicks are instant instead of re-paying pacing per leg. A
+5 calls/min, so keyless gets a burst of 6, then a slow refill; a
+Demo key at 100 calls/min refills faster). The web layer serves a
+whole-result cache (fresh 5 min, then stale-while-revalidate up to
+1 h, labelled by age, persisted to disk), so repeat and chip
+clicks are instant instead of re-running every upstream leg.
+Best-effort CoinGecko legs (comparables / chart / tickers) on a
+foreground click only spend rate-limit budget when it is plentiful
+and otherwise warm in the background, so they cannot trigger the
+429 cooldown that would error the next token; background scan and
+prewarm must leave a visitor reserve in the bucket and prewarm is
+delayed/staggered after startup instead of bursting. Analysis legs
+run in parallel and the MCP session is reused across tokens. A
 429 opens a cooldown circuit-breaker that serves stale cache or
 fails fast instead of hammering (every request, including 429s,
 counts toward the per-minute limit), and a token that still fails
