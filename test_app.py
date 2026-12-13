@@ -550,7 +550,7 @@ class BrandLogoAssets(unittest.TestCase):
     def test_whitelist_only(self):
         self.assertIsNone(app.logo_asset("../../etc/passwd"))
         self.assertIsNone(app.logo_asset("coingecko-logo.gif"))
-        self.assertIsNone(app.logo_asset("coingecko-logo.svg"))  # not dropped in yet
+        self.assertEqual(app.logo_asset("coingecko-logo.svg")[1],"image/svg+xml")  # Brand Kit SVG installed
     def test_brand_kit_file_served_when_present(self):
         import tempfile, os
         tmp = tempfile.mkdtemp()
@@ -586,7 +586,7 @@ class ConvictionScore(unittest.TestCase):
     def test_render_page_resolves_logo_server_side(self):
         html=app.render_page()
         self.assertNotIn("__CG_LOGO__",html); self.assertNotIn("__GT_LOGO__",html)
-        self.assertIn("/assets/coingecko-logo.ico",html)  # same-origin official symbol
+        self.assertIn("/assets/coingecko-logo.svg",html)  # Brand Kit SVG
         import tempfile,os
         tmp=tempfile.mkdtemp(); open(os.path.join(tmp,"coingecko-logo.svg"),"w").write("<svg/>")
         open(os.path.join(tmp,"geckoterminal-logo.svg"),"w").write("<svg/>")
@@ -651,7 +651,7 @@ class UsefulnessBestEffort(unittest.TestCase):
         with patch.object(app,"favicon_asset",return_value=b"ICO"):
             data,ctype=app.logo_asset("coingecko-logo.ico")
         self.assertEqual((data,ctype),(b"ICO","image/x-icon"))
-        self.assertEqual(app.logo_src("geckoterminal"),"/assets/geckoterminal-logo.ico")
+        self.assertEqual(app.logo_src("geckoterminal"),"/assets/geckoterminal-logo.svg")
     def test_completeness_names_missing_legs(self):
         with patch.object(app,"cg",side_effect=[COIN,[]]),\
              patch.object(app,"solana_onchain",return_value=ONCHAIN):

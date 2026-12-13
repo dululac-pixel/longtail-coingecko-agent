@@ -183,11 +183,11 @@ CoinGecko data is the core of the product:
   by" next to the linked GeckoTerminal logo, shown close to the data
   (directly under the header, Sources card and footer; logo resolved
 server-side from `assets/` when the Brand Kit file is present), with
-the guide's optional UTM. The guide
-  says to download the actual SVG/PNG logos from the Brand Kit (not
-  the sample images): drop them in as `assets/coingecko-logo.svg`
-  and `assets/geckoterminal-logo.svg` (or `.png`) and they are served
-  and used automatically; until then the official site favicon brand
+the guide's optional UTM. The actual SVG logos from the official
+  CoinGecko Brand Kit (CG-GT Logos: CG-Lockup-2 + GT-Lockup, light
+  background variants, unmodified) are installed as
+  `assets/coingecko-logo.svg` and `assets/geckoterminal-logo.svg`
+  and served automatically; the official site favicon brand
   symbol (unmodified) is fetched once server-side and served
   same-origin at `/assets/coingecko-logo.ico` /
   `/assets/geckoterminal-logo.ico`, linked the same way — hotlinking
