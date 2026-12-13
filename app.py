@@ -204,7 +204,7 @@ def analyze(coin_id):
         holder_txt = (f"the top 5 token accounts hold {onchain['top5_share_pct']}% of supply"
                       if onchain["top5_share_pct"] is not None
                       else "holder concentration was not returned by the public RPC this run")
-        chain_txt = (f"On Solana, mint {mint} has supply {onchain['supply_ui']:,.0f}, "
+        chain_txt = (f"On Solana, mint {mint[:6]}…{mint[-6:]} has supply {onchain['supply_ui']:,.0f}, "
                      f"mint authority {'LIVE' if onchain['mint_authority'] else 'revoked'}, "
                      f"freeze authority {'LIVE' if onchain['freeze_authority'] else 'revoked'}, and {holder_txt}. ")
     elif not mint:
@@ -220,7 +220,7 @@ def analyze(coin_id):
     )
     return {
         "coin": {"id": d["id"], "name": d["name"], "symbol": d["symbol"],
-                 "categories": cats[:4], "image": (d.get("image") or {}).get("large", "")},
+                 "categories": cats[:4], "rank": d.get("market_cap_rank"), "image": (d.get("image") or {}).get("large", "")},
         "market": market, "solana_mint": mint, "onchain": onchain,
         "onchain_error": onchain_error, "comparables": comparables,
         "flags": flags, "verdict": verdict, "memo": memo,
@@ -231,73 +231,158 @@ def analyze(coin_id):
 
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LongTail — Solana token due-diligence agent</title>
+<title>LongTail — Solana token due diligence · Data by CoinGecko</title>
 <style>
-*{box-sizing:border-box}html,body{overflow-x:hidden;max-width:100%}body{margin:0;overflow-wrap:break-word;background:#05070f;color:#eaf6ff;font-family:"Plus Jakarta Sans",system-ui,sans-serif}
-.glow{position:fixed;inset:0;background:radial-gradient(700px 420px at 15% -5%,rgba(0,229,255,.20),transparent 60%),radial-gradient(700px 420px at 90% 0%,rgba(255,0,200,.16),transparent 60%);pointer-events:none}
-main{width:100%;max-width:1080px;margin:auto;padding:48px 20px 70px;position:relative}
-h1{font-size:clamp(34px,11vw,68px);overflow-wrap:break-word;line-height:1.02;margin:10px 0}
-.grad{background:linear-gradient(90deg,#00e5ff,#7c4dff,#ff00c8);-webkit-background-clip:text;color:transparent}
-.sub{color:#a9c4d8;font-size:18px;max-width:640px;line-height:1.55}
-.pill{display:inline-block;max-width:100%;overflow-wrap:anywhere;border:1px solid rgba(0,229,255,.4);color:#8ef3ff;border-radius:999px;padding:6px 14px;font-size:13px}
-.bar{display:flex;gap:10px;flex-wrap:wrap;margin:30px 0 12px}
-input{flex:1 1 220px;min-width:0;width:100%;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.16);color:#fff;border-radius:16px;padding:16px 18px;font-size:17px}
-button{background:linear-gradient(90deg,#00e5ff,#ff00c8);border:0;color:#04121a;font-weight:800;border-radius:16px;padding:16px 26px;font-size:16px;cursor:pointer}
-.chips button{background:rgba(255,255,255,.07);color:#cfeeff;font-weight:600;padding:9px 15px;border-radius:999px;font-size:14px}
-.card{background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.11);border-radius:24px;padding:24px;margin-top:18px;backdrop-filter:blur(10px)}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:14px}.stat{min-width:0}
-.stat b{display:block;font-size:clamp(18px,2.4vw,26px);margin-top:6px;overflow-wrap:anywhere}.stat span{color:#8fb2c9;font-size:13px}
-.verdict{font-size:clamp(22px,7vw,30px);font-weight:900;overflow-wrap:anywhere;line-height:1.2}.memo{overflow-wrap:anywhere;word-break:break-word;max-width:100%;line-height:1.65;color:#d7ecfa;font-size:17px}
-.flag{padding:12px 16px;border-radius:14px;margin:9px 0;background:rgba(255,190,0,.10);border:1px solid rgba(255,190,0,.35)}
-.flag.risk{background:rgba(255,60,90,.12);border-color:rgba(255,60,90,.45)}
-.flag.ok{background:rgba(0,255,170,.10);border-color:rgba(0,255,170,.4)}
-table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{overflow-wrap:anywhere}td,th{padding:10px 8px;border-bottom:1px solid rgba(255,255,255,.09);text-align:left}
-.mono{font-family:ui-monospace,monospace;word-break:break-all;font-size:13px;color:#9fd8f2}
-footer{color:#7d9db4;margin-top:34px;font-size:14px;line-height:1.6}a{color:#6ee7ff}
-@media(max-width:640px){main{padding:28px 16px 48px}.sub{font-size:16px}.bar{flex-direction:column}.bar input{flex:none;height:auto}.bar button{width:100%}.chips{display:flex;flex-wrap:wrap;gap:8px}.card{padding:18px 16px;border-radius:20px}.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.stat b{font-size:18px}td,th{padding:8px 4px;font-size:13px}footer{overflow-wrap:anywhere}}
-</style></head><body><div class="glow"></div><main>
-<span class="pill">Superteam Long Tail · CoinGecko × Solana</span>
-<h1>LongTail<br><span class="grad">due-diligence agent</span></h1>
-<p class="sub">Type a token. The agent pulls live CoinGecko market data, then reads the
-Solana mint onchain — supply, authorities, holder concentration. Every number traceable.</p>
-<div class="bar"><input id="c" value="bonk" aria-label="CoinGecko coin id">
-<button id="go">Run due diligence</button></div>
-<div class="chips">
+*{box-sizing:border-box;min-width:0}
+html,body{overflow-x:hidden;max-width:100%}
+body{margin:0;background:#f8fafd;color:#0d1421;font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:#1e7a00;text-decoration:none}a:hover{text-decoration:underline}
+.topbar{background:#fff;border-bottom:1px solid #e6ebf0;position:sticky;top:0;z-index:10}
+.topbar-in{max-width:1100px;margin:auto;padding:12px 16px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.logo{display:flex;align-items:center;gap:8px;font-weight:800;font-size:19px;color:#0d1421}
+.logo .dot{width:26px;height:26px;border-radius:50%;background:#4bcc00;color:#fff;display:grid;place-items:center;font-size:15px;font-weight:900;flex:none}
+.topbar .tag{color:#58667e;font-size:13px}
+.live{margin-left:auto;display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:#1e7a00;background:#e9fbe3;border:1px solid #b8ecab;padding:4px 10px;border-radius:999px}
+.live i{width:7px;height:7px;border-radius:50%;background:#4bcc00;display:block}
+main{width:100%;max-width:1100px;margin:auto;padding:26px 16px 56px}
+h1{font-size:clamp(26px,6vw,38px);line-height:1.15;margin:0 0 8px;overflow-wrap:break-word}
+.sub{color:#58667e;font-size:15px;line-height:1.6;margin:0;max-width:720px;overflow-wrap:break-word}
+.bar{display:flex;gap:10px;margin:22px 0 12px;flex-wrap:wrap}
+.search{flex:1 1 260px;display:flex;align-items:center;gap:8px;background:#fff;border:1px solid #dfe6ee;border-radius:999px;padding:6px 6px 6px 18px;box-shadow:0 1px 3px rgba(13,20,33,.05)}
+.search:focus-within{border-color:#4bcc00;box-shadow:0 0 0 3px rgba(75,204,0,.18)}
+.search input{flex:1;border:0;outline:0;font-size:16px;color:#0d1421;background:transparent;width:100%}
+.search button{background:#4bcc00;border:0;color:#0d1421;font-weight:800;border-radius:999px;padding:11px 22px;font-size:15px;cursor:pointer;flex:none}
+.search button:hover{background:#43b800}
+.chips{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.chips span{color:#808a9d;font-size:13px}
+.chips button{background:#fff;border:1px solid #e6ebf0;color:#0d1421;font-weight:600;padding:7px 14px;border-radius:999px;font-size:13px;cursor:pointer}
+.chips button:hover{border-color:#4bcc00;color:#1e7a00}
+.card{background:#fff;border:1px solid #e6ebf0;border-radius:16px;padding:20px;margin-top:16px;box-shadow:0 1px 2px rgba(13,20,33,.04)}
+.card h2{font-size:17px;margin:0 0 14px}
+.coinhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.coinhead img{width:42px;height:42px;border-radius:50%;flex:none}
+.coinname{font-size:clamp(22px,6vw,30px);font-weight:800;line-height:1.15;overflow-wrap:anywhere}
+.sym{color:#808a9d;font-weight:600;text-transform:uppercase;font-size:15px}
+.badge{background:#eff2f5;color:#58667e;font-size:12px;font-weight:700;padding:4px 9px;border-radius:6px;white-space:nowrap}
+.cat{background:#f3f6fa;color:#58667e;font-size:12px;padding:4px 9px;border-radius:999px;overflow-wrap:anywhere}
+.pricerow{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:16px}
+.price{font-size:clamp(30px,9vw,44px);font-weight:800;letter-spacing:-.5px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.pct{font-weight:800;font-size:14px;padding:5px 10px;border-radius:8px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.pct.up{background:#e9fbe3;color:#1e7a00}.pct.down{background:#fdecec;color:#c81e1e}
+.pct small{font-weight:600;opacity:.75}
+.spark{margin-top:14px}.spark svg{display:block;width:100%;height:96px}
+.sparkcap{color:#808a9d;font-size:12px;margin-top:6px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:0 40px;margin:8px 0 0}
+.stat{display:flex;justify-content:space-between;align-items:baseline;gap:16px;padding:11px 0;border-bottom:1px solid #eff2f5}
+.stat dt{color:#58667e;font-size:14px;flex:none}
+.stat dd{margin:0;font-weight:700;font-size:14px;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.verdict{border-left:5px solid #4bcc00;background:#f4fdee}
+.verdict.watch{border-left-color:#f5a623;background:#fffaf0}
+.verdict.caution{border-left-color:#e5484d;background:#fdf2f2}
+.verdict .vtitle{font-size:19px;font-weight:800;overflow-wrap:anywhere}
+.memo{color:#334155;line-height:1.65;font-size:15px;margin:10px 0 0;overflow-wrap:anywhere;word-break:break-word}
+.flag{display:flex;gap:10px;padding:11px 14px;border-radius:10px;margin:8px 0;font-size:14px;line-height:1.55;overflow-wrap:anywhere}
+.flag i{width:9px;height:9px;border-radius:50%;flex:none;margin-top:6px}
+.flag.ok{background:#f4fdee}.flag.ok i{background:#4bcc00}
+.flag.watch{background:#fffaf0}.flag.watch i{background:#f5a623}
+.flag.risk{background:#fdf2f2}.flag.risk i{background:#e5484d}
+.mintbox{background:#f8fafd;border:1px solid #e6ebf0;border-radius:10px;padding:12px 14px}
+.mintbox .lbl{color:#808a9d;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.4px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;word-break:break-all;overflow-wrap:anywhere;color:#0d1421;margin-top:4px}
+.auth{display:inline-block;font-weight:800;font-size:13px;padding:3px 9px;border-radius:6px;white-space:nowrap}
+.auth.revoked{background:#e9fbe3;color:#1e7a00}.auth.live{background:#fdecec;color:#c81e1e}
+.tblwrap{overflow-x:auto;-webkit-overflow-scrolling:touch;margin:0 -4px;padding:0 4px}
+table{width:100%;min-width:520px;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th{color:#808a9d;font-size:11px;text-transform:uppercase;letter-spacing:.4px;text-align:right;padding:8px;border-bottom:1px solid #e6ebf0;white-space:nowrap}
+th:first-child{text-align:left}
+td{padding:11px 8px;border-bottom:1px solid #eff2f5;text-align:right;font-size:14px;overflow-wrap:anywhere}
+td:first-child{text-align:left;font-weight:700}
+td .up{color:#1e7a00;font-weight:700}td .down{color:#c81e1e;font-weight:700}
+.note{color:#58667e;font-size:14px;line-height:1.6;overflow-wrap:anywhere}
+.src{color:#58667e;font-size:13px;line-height:1.7;overflow-wrap:anywhere}
+.err{background:#fdf2f2;border-color:#f3c2c2;color:#7a1d1d}
+.loading{color:#58667e;font-size:15px}
+footer{color:#808a9d;margin-top:30px;font-size:13px;line-height:1.7;overflow-wrap:anywhere}
+@media(max-width:640px){main{padding:20px 14px 44px}.card{padding:16px 14px;border-radius:14px}.search{flex-basis:100%}.stat dt{font-size:13px}.stat dd{font-size:13px}.price{font-size:34px}}
+</style></head><body>
+<header class="topbar"><div class="topbar-in">
+<span class="logo"><span class="dot">L</span>LongTail</span>
+<span class="tag">Solana token due diligence · Data by CoinGecko</span>
+<span class="live"><i></i>LIVE</span></div></header>
+<main>
+<h1>Check a Solana token before you trust it</h1>
+<p class="sub">Live CoinGecko market data plus a direct Solana onchain read — mint and freeze
+authority, supply, holder concentration. Every number traceable to its source.</p>
+<div class="bar"><form class="search" id="f">
+<input id="c" value="bonk" aria-label="CoinGecko coin id" autocomplete="off" spellcheck="false">
+<button type="submit">Analyze</button></form></div>
+<div class="chips"><span>Trending:</span>
 <button data-c="bonk">BONK</button><button data-c="jupiter-exchange-solana">JUP</button>
 <button data-c="pyth-network">PYTH</button><button data-c="dogwifcoin">WIF</button>
 <button data-c="solana">SOL</button></div>
 <div id="out"></div>
-<footer>Market data by <a href="https://www.coingecko.com">CoinGecko</a> · Onchain reads from
-Solana mainnet RPC · Not financial advice. A clean check is not a buy signal.</footer>
+<footer>Market data by <a href="https://www.coingecko.com" target="_blank" rel="noopener">CoinGecko</a> ·
+Onchain reads from Solana mainnet RPC · Not financial advice. A clean check is not a buy signal.</footer>
 </main><script>
 const out=document.getElementById('out'),c=document.getElementById('c');
-const fmt=(n,d=2)=>{if(n==null)return '—';const v=Math.abs(n)<0.01?Number(n).toFixed(10).replace(/0+$/,'').replace(/\.$/,''):Number(n).toLocaleString(undefined,{maximumFractionDigits:d});return '$'+v};
-async function run(id){out.innerHTML='<div class="card">Agent gathering CoinGecko + Solana data…</div>';
+const esc=s=>String(s??'').replace(/[&<>"']/g,k=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[k]));
+const fmt=(n,d=2)=>{if(n==null)return '—';const v=Math.abs(n)<0.01?Number(n).toFixed(10).replace(/0+$/,'').replace(/\.$/,''):Number(n).toLocaleString('en-US',{maximumFractionDigits:d});return '$'+v};
+const num=n=>n==null?'—':Number(n).toLocaleString('en-US',{maximumFractionDigits:0});
+const pct=(v,label)=>v==null?'':`<span class="pct ${v>=0?'up':'down'}">${v>=0?'▲':'▼'} ${Math.abs(v).toFixed(2)}% <small>${label}</small></span>`;
+function spark(data,up){if(!data||data.length<2)return '';
+ const w=600,h=96,min=Math.min(...data),max=Math.max(...data),rg=(max-min)||1;
+ const pts=data.map((v,i)=>`${(i/(data.length-1)*w).toFixed(1)},${(h-6-((v-min)/rg)*(h-12)).toFixed(1)}`).join(' ');
+ const col=up?'#4bcc00':'#e5484d';
+ return `<div class="spark"><svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="7 day price chart">
+ <polygon points="0,${h} ${pts} ${w},${h}" fill="${col}" opacity="0.12"/>
+ <polyline points="${pts}" fill="none" stroke="${col}" stroke-width="2.5" stroke-linejoin="round"/></svg>
+ <div class="sparkcap">Price · last 7 days · CoinGecko</div></div>`}
+async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGecko market data + Solana onchain read…</div>';
  try{const r=await fetch('/api/'+encodeURIComponent(id));const x=await r.json();
- if(x.error)throw new Error(x.error);const m=x.market,o=x.onchain;
- out.innerHTML=`<div class="card"><div class="verdict">${x.coin.name} (${x.coin.symbol.toUpperCase()}) — ${x.verdict}</div>
- <p class="memo">${x.memo}</p><div class="grid">
- <div class="stat"><span>Price</span><b>${fmt(m.price_usd,6)}</b></div>
- <div class="stat"><span>24h change</span><b>${m.change_24h?.toFixed(2)}%</b></div>
- <div class="stat"><span>Market cap</span><b>${fmt(m.market_cap,0)}</b></div>
- <div class="stat"><span>24h volume</span><b>${fmt(m.volume_24h,0)}</b></div>
- <div class="stat"><span>FDV</span><b>${fmt(m.fully_diluted_valuation,0)}</b></div>
- <div class="stat"><span>7d change</span><b>${m.change_7d?.toFixed(2)}%</b></div></div></div>
- <div class="card"><h2>Risk flags</h2>${x.flags.map(f=>`<div class="flag ${f.level}">${f.text}</div>`).join('')}</div>
- ${o?`<div class="card"><h2>Solana onchain</h2><p class="mono">Mint ${o.mint}</p>
- <div class="grid"><div class="stat"><span>Supply</span><b>${o.supply_ui.toLocaleString()}</b></div>
- <div class="stat"><span>Mint authority</span><b>${o.mint_authority?'LIVE':'Revoked'}</b></div>
- <div class="stat"><span>Freeze authority</span><b>${o.freeze_authority?'LIVE':'Revoked'}</b></div>
- <div class="stat"><span>Top 5 share</span><b>${o.top5_share_pct==null?'—':o.top5_share_pct+'%'}</b></div></div>
- <p><a href="${o.explorer}" target="_blank" rel="noopener">View mint on Solscan</a></p></div>`
- :`<div class="card"><h2>Solana onchain</h2><p>${x.solana_mint?'RPC check failed: '+(x.onchain_error||''):'CoinGecko lists no Solana mint for this coin.'}</p></div>`}
- ${x.comparables.length?`<div class="card"><h2>Same-category comparables (CoinGecko)</h2><table>
- <tr><th>Coin</th><th>Price</th><th>Market cap</th><th>24h</th></tr>
- ${x.comparables.map(k=>`<tr><td>${k.symbol.toUpperCase()}</td><td>${fmt(k.price_usd,6)}</td><td>${fmt(k.market_cap,0)}</td><td>${k.change_24h?.toFixed(2)}%</td></tr>`).join('')}
- </table></div>`:''}
- <div class="card"><h2>Sources</h2><p class="mono">${x.sources.join('<br>')}<br>${x.attribution}</p></div>`;
- }catch(e){out.innerHTML=`<div class="card">Could not analyze “${id}”: ${e.message}. Try a CoinGecko coin id like bonk.</div>`}}
-document.getElementById('go').onclick=()=>run(c.value.trim());
+ if(x.error)throw new Error(x.error);const m=x.market,o=x.onchain,sym=esc(x.coin.symbol.toUpperCase());
+ const vcls=x.verdict==='CAUTION'?'caution':x.verdict==='WATCH'?'watch':'';
+ out.innerHTML=`
+ <section class="card">
+  <div class="coinhead">${x.coin.image?`<img src="${esc(x.coin.image)}" alt="" onerror="this.style.display='none'">`:''}
+   <span class="coinname">${esc(x.coin.name)}</span><span class="sym">${sym}</span>
+   ${x.coin.rank?`<span class="badge">Rank #${x.coin.rank}</span>`:''}
+   ${(x.coin.categories||[]).map(k=>`<span class="cat">${esc(k)}</span>`).join('')}</div>
+  <div class="pricerow"><span class="price">${fmt(m.price_usd,6)}</span>${pct(m.change_24h,'24h')}${pct(m.change_7d,'7d')}</div>
+  ${spark(m.sparkline_7d,(m.change_7d??0)>=0)}
+  <dl class="stats">
+   <div class="stat"><dt>Market Cap</dt><dd>${fmt(m.market_cap,0)}</dd></div>
+   <div class="stat"><dt>Fully Diluted Valuation</dt><dd>${fmt(m.fully_diluted_valuation,0)}</dd></div>
+   <div class="stat"><dt>24h Trading Volume</dt><dd>${fmt(m.volume_24h,0)}</dd></div>
+   <div class="stat"><dt>Circulating Supply</dt><dd>${num(m.circulating_supply)} ${sym}</dd></div>
+   <div class="stat"><dt>Total Supply</dt><dd>${num(m.total_supply)} ${sym}</dd></div>
+   <div class="stat"><dt>All-Time High</dt><dd>${fmt(m.ath_usd,6)}</dd></div>
+  </dl>
+ </section>
+ <section class="card verdict ${vcls}"><div class="vtitle">Verdict — ${esc(x.verdict)}</div>
+  <p class="memo">${esc(x.memo)}</p></section>
+ <section class="card"><h2>Risk flags</h2>
+  ${x.flags.map(f=>`<div class="flag ${esc(f.level)}"><i></i><span>${esc(f.text)}</span></div>`).join('')}</section>
+ ${o?`<section class="card"><h2>Solana onchain</h2>
+  <div class="mintbox"><div class="lbl">Mint address</div><div class="mono">${esc(o.mint)}</div></div>
+  <dl class="stats">
+   <div class="stat"><dt>Mint Authority</dt><dd><span class="auth ${o.mint_authority?'live':'revoked'}">${o.mint_authority?'LIVE':'Revoked'}</span></dd></div>
+   <div class="stat"><dt>Freeze Authority</dt><dd><span class="auth ${o.freeze_authority?'live':'revoked'}">${o.freeze_authority?'LIVE':'Revoked'}</span></dd></div>
+   <div class="stat"><dt>Onchain Supply</dt><dd>${num(o.supply_ui)}</dd></div>
+   <div class="stat"><dt>Top 5 Holders Share</dt><dd>${o.top5_share_pct==null?'Not returned by RPC':o.top5_share_pct+'%'}</dd></div>
+  </dl>
+  <p class="note" style="margin:14px 0 0"><a href="${esc(o.explorer)}" target="_blank" rel="noopener">View mint on Solscan ↗</a></p></section>`
+ :`<section class="card"><h2>Solana onchain</h2><p class="note">${x.solana_mint?'RPC check failed honestly: '+esc(x.onchain_error||''):'CoinGecko lists no Solana mint for this coin, so no onchain check was possible.'}</p></section>`}
+ <section class="card"><h2>Same-category comparables</h2>
+  ${x.comparables.length?`<div class="tblwrap"><table>
+   <tr><th>Coin</th><th>Price</th><th>24h</th><th>Market Cap</th></tr>
+   ${x.comparables.map(k=>`<tr><td>${esc(k.symbol.toUpperCase())}</td><td>${fmt(k.price_usd,6)}</td>
+   <td>${k.change_24h==null?'—':`<span class="${k.change_24h>=0?'up':'down'}">${k.change_24h>=0?'▲':'▼'} ${Math.abs(k.change_24h).toFixed(2)}%</span>`}</td>
+   <td>${fmt(k.market_cap,0)}</td></tr>`).join('')}</table></div>`
+  :'<p class="note">No same-category comparables were returned by CoinGecko this run.</p>'}
+ </section>
+ <section class="card"><h2>Sources</h2><p class="src">${x.sources.map(esc).join('<br>')}<br>${esc(x.attribution)}</p></section>`;
+ }catch(e){out.innerHTML=`<div class="card err">Could not analyze “${esc(id)}”: ${esc(e.message)} Try a CoinGecko coin id like <b>bonk</b>.</div>`}}
+document.getElementById('f').onsubmit=e=>{e.preventDefault();run(c.value.trim())};
 document.querySelectorAll('.chips button').forEach(b=>b.onclick=()=>{c.value=b.dataset.c;run(b.dataset.c)});
 run('bonk');
 </script></body></html>"""
