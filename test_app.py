@@ -173,3 +173,38 @@ class LiquidityAttributionHeader(unittest.TestCase):
             "fully_diluted_valuation":900_000_000,"change_24h":1.0},ONCHAIN,
             dict(LIQ,total_reserve_usd=1_000_000))
         self.assertTrue(any("Thin DEX liquidity" in f["text"] for f in flags))
+
+
+class AutonomousAgent(unittest.TestCase):
+    def _result(self, verdict):
+        return {"coin":{"id":"bonk","symbol":"bonk"},
+                "market":{"price_usd":1.0,"change_24h":2.0},
+                "verdict":verdict,"flags":[{"level":"ok","text":"f"}],
+                "memo":"m"}
+    def setUp(self):
+        with app._AGENT_LOCK:
+            app._AGENT.update({"latest":[],"alerts":[],"scans":0,
+                               "last_scan_at":None,"next_scan_at":None})
+    def test_decide_action_grounded(self):
+        self.assertEqual(app.decide_action(self._result("CAUTION"))["action"],"ESCALATE")
+        self.assertEqual(app.decide_action(self._result("WATCH"))["action"],"WATCH_ONLY")
+        self.assertEqual(app.decide_action(self._result("CLEAN CHECKS"))["action"],"NO_RED_FLAG")
+    def test_agent_scan_records_and_alerts_on_change(self):
+        app.agent_scan(["BONK"], analyze_fn=lambda q: self._result("CLEAN CHECKS"))
+        snap=app.agent_scan(["BONK"], analyze_fn=lambda q: self._result("CAUTION"))
+        self.assertEqual(snap["scans"],2)
+        self.assertEqual(snap["latest"][0]["action"],"ESCALATE")
+        self.assertEqual(snap["alerts"][0]["from"],"CLEAN CHECKS")
+        self.assertEqual(snap["alerts"][0]["to"],"CAUTION")
+    def test_agent_scan_error_is_honest_entry(self):
+        def boom(q): raise RuntimeError("rate-limiting")
+        snap=app.agent_scan(["ZZZ"], analyze_fn=boom)
+        self.assertEqual(snap["latest"][0]["verdict"],"ERROR")
+        self.assertEqual(snap["latest"][0]["action"],"RETRY_NEXT_SCAN")
+        self.assertIn("rate-limiting",snap["latest"][0]["error"])
+    def test_agent_status_and_page_panel(self):
+        st=app.agent_status()
+        self.assertIn("BONK",st["watchlist"])
+        self.assertIn("Never trades",st["policy"])
+        self.assertIn("Autonomous watch agent",app.PAGE)
+        self.assertIn("/api/agent",app.PAGE)

@@ -8,7 +8,8 @@ Solana mainnet RPC (supply, mint/freeze authority, largest holders).
 Every figure in the memo is traceable to one of those two sources.
 No API key is committed; COINGECKO_API_KEY is optional (demo/analyst key).
 """
-import html, json, os, re, threading, time, urllib.error, urllib.request, urllib.parse
+import html, json, os, re, sys, threading, time, urllib.error, urllib.request, urllib.parse
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # CoinGecko plan decides host + header (docs.coingecko.com): Demo key ->
@@ -404,6 +405,123 @@ def analyze(raw):
         "attribution": "Data powered by CoinGecko",
     }
 
+# --- Autonomous watch agent -------------------------------------------------
+# The agent does not wait for a human query: on a schedule it scans a
+# watchlist of Solana tokens end to end (CoinGecko market data +
+# GeckoTerminal pools + Solana RPC), decides an action per token from
+# the grounded flags, records every scan, and raises an alert whenever
+# a verdict changes or a risk flag appears. It never trades and never
+# invents a number: a failed scan is recorded as an error entry.
+WATCHLIST = [t.strip() for t in os.getenv(
+    "AGENT_WATCHLIST", "BONK,JUP,PYTH,WIF").split(",") if t.strip()][:8]
+WATCH_INTERVAL = max(300, int(os.getenv("AGENT_INTERVAL_SECONDS", "1800")))
+_AGENT = {"started_at": None, "last_scan_at": None, "next_scan_at": None,
+          "scans": 0, "latest": [], "alerts": [], "running": False}
+_AGENT_LOCK = threading.Lock()
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+def decide_action(result):
+    """Grounded decision from the flags — the agent's own call, no LLM
+    guesswork: every action cites the verdict that produced it."""
+    verdict = result.get("verdict", "")
+    if verdict == "CAUTION":
+        return {"action": "ESCALATE", "reason": "Risk flag present — do not buy; human review required."}
+    if verdict == "WATCH":
+        return {"action": "WATCH_ONLY", "reason": "Watch-level flag present — monitor, do not chase."}
+    return {"action": "NO_RED_FLAG", "reason": "No red flag from these checks. Still not a buy signal."}
+
+def agent_scan(watchlist=None, analyze_fn=None):
+    """One autonomous pass over the watchlist. Sequential on purpose:
+    CoinGecko free tier + public RPCs punish bursts, so the agent
+    paces itself through the same cache/retry path as the web UI."""
+    analyze_fn = analyze_fn or analyze
+    entries, alerts = [], []
+    with _AGENT_LOCK:
+        previous = {e["query"]: e for e in _AGENT["latest"]}
+    for query in (watchlist or WATCHLIST):
+        try:
+            r = analyze_fn(query)
+            decision = decide_action(r)
+            entry = {"query": query, "coin": r["coin"]["id"],
+                     "symbol": r["coin"]["symbol"].upper(),
+                     "price_usd": r["market"]["price_usd"],
+                     "change_24h": r["market"]["change_24h"],
+                     "verdict": r["verdict"], **decision,
+                     "flags": [f["text"] for f in r["flags"]],
+                     "memo": r["memo"], "scanned_at": _now_iso(), "error": None}
+        except Exception as e:  # honest error entry, never fabricated
+            entry = {"query": query, "coin": None, "symbol": query.upper(),
+                     "price_usd": None, "change_24h": None, "verdict": "ERROR",
+                     "action": "RETRY_NEXT_SCAN",
+                     "reason": f"Scan failed honestly: {e}",
+                     "flags": [], "memo": "", "scanned_at": _now_iso(),
+                     "error": str(e)}
+        entries.append(entry)
+        old = previous.get(query)
+        if old and old["verdict"] != entry["verdict"]:
+            alerts.append({"at": entry["scanned_at"], "query": query,
+                           "from": old["verdict"], "to": entry["verdict"],
+                           "action": entry["action"], "reason": entry["reason"]})
+        elif entry["verdict"] == "CAUTION" and not old:
+            alerts.append({"at": entry["scanned_at"], "query": query,
+                           "from": None, "to": "CAUTION",
+                           "action": entry["action"], "reason": entry["reason"]})
+    with _AGENT_LOCK:
+        _AGENT["latest"] = entries
+        _AGENT["alerts"] = (alerts + _AGENT["alerts"])[:50]
+        _AGENT["scans"] += 1
+        _AGENT["last_scan_at"] = _now_iso()
+        _AGENT["next_scan_at"] = datetime.fromtimestamp(
+            time.time() + WATCH_INTERVAL, timezone.utc).isoformat(timespec="seconds")
+        snapshot = dict(_AGENT)
+    state_file = os.getenv("AGENT_STATE_FILE", "")
+    if state_file:
+        try:
+            with open(state_file, "w") as fh:
+                json.dump(snapshot, fh, indent=2)
+        except OSError:
+            pass  # state file is best-effort; memory is the source of truth
+    return snapshot
+
+def agent_status():
+    with _AGENT_LOCK:
+        return {"agent": "LongTail autonomous watch agent",
+                "watchlist": WATCHLIST, "interval_seconds": WATCH_INTERVAL,
+                "started_at": _AGENT["started_at"],
+                "last_scan_at": _AGENT["last_scan_at"],
+                "next_scan_at": _AGENT["next_scan_at"],
+                "scans_completed": _AGENT["scans"],
+                "running": _AGENT["running"],
+                "latest": list(_AGENT["latest"]),
+                "alerts": list(_AGENT["alerts"]),
+                "policy": "Scans on schedule without human input, decides "
+                          "ESCALATE / WATCH_ONLY / NO_RED_FLAG from grounded "
+                          "flags, alerts on verdict change. Never trades."}
+
+def _agent_loop():
+    with _AGENT_LOCK:
+        _AGENT["running"] = True
+        _AGENT["started_at"] = _now_iso()
+    while True:
+        try:
+            agent_scan()
+        except Exception:
+            pass  # a failed pass never kills the agent; next scan retries
+        time.sleep(WATCH_INTERVAL)
+
+def start_agent():
+    """Start the autonomous loop in a daemon thread (server mode).
+    AGENT_WATCH=0 disables it; default on so the live demo is a real
+    agent, not only a form waiting for a human."""
+    if os.getenv("AGENT_WATCH", "1") == "0":
+        return None
+    t = threading.Thread(target=_agent_loop, daemon=True, name="longtail-agent")
+    t.start()
+    return t
+
+
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LongTail — Solana token due diligence · Data powered by CoinGecko</title>
@@ -500,6 +618,7 @@ authority, supply, holder concentration. Every number traceable to its source.</
 <button data-c="PYTH">PYTH</button><button data-c="WIF">WIF</button>
 <button data-c="SOL">SOL</button></div>
 <div id="out"></div>
+<section class="card" id="agentcard"><h2>Autonomous watch agent</h2><p class="note" id="agentnote">Loading agent status…</p><div id="agentout"></div></section>
 <footer><span class="attr">Data powered by
 <a href="https://www.coingecko.com/en/api?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img src="https://www.coingecko.com/favicon.ico" alt="CoinGecko logo" width="22" height="22"> <span class="wm">CoinGecko</span></a>
 · On-chain data powered by
@@ -584,6 +703,18 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
 document.getElementById('f').onsubmit=e=>{e.preventDefault();run(c.value.trim())};
 document.querySelectorAll('.chips button').forEach(b=>b.onclick=()=>{c.value=b.dataset.c;run(b.dataset.c)});
 run('bonk');
+async function agent(){try{const r=await fetch('/api/agent');const a=await r.json();
+ document.getElementById('agentnote').textContent=
+  `Scans ${a.watchlist.join(', ')} every ${Math.round(a.interval_seconds/60)} min without human input · scans completed: ${a.scans_completed} · last: ${a.last_scan_at||'pending'} · next: ${a.next_scan_at||'—'} · ${a.policy}`;
+ document.getElementById('agentout').innerHTML=a.latest.length?
+  `<div class="tblwrap"><table><tr><th>Token</th><th>Price</th><th>24h</th><th>Verdict</th><th>Agent decision</th></tr>
+   ${a.latest.map(e=>`<tr><td>${esc(e.symbol)}</td><td>${fmt(e.price_usd,6)}</td>
+   <td>${e.change_24h==null?'—':e.change_24h.toFixed(2)+'%'}</td><td>${esc(e.verdict)}</td>
+   <td>${esc(e.action)}</td></tr>`).join('')}</table></div>`+
+   (a.alerts.length?`<p class="note" style="margin:12px 0 0">Alerts: ${a.alerts.slice(0,5).map(x=>esc(x.query)+' '+esc(x.from||'—')+' → '+esc(x.to)).join(' · ')}</p>`:'')
+  :'<p class="note">First autonomous scan is running…</p>';
+ }catch(e){document.getElementById('agentnote').textContent='Agent status unavailable: '+e.message}}
+agent();setInterval(agent,60000);
 </script></body></html>"""
 
 class H(BaseHTTPRequestHandler):
@@ -598,6 +729,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/healthz":
             return self._send(200, json.dumps({"ok": True}), "application/json")
+        if self.path == "/api/agent":
+            return self._send(200, json.dumps(agent_status()), "application/json")
         if self.path.startswith("/api/"):
             try:
                 return self._send(200, json.dumps(analyze(urllib.parse.unquote(self.path[5:]))),
@@ -607,6 +740,13 @@ class H(BaseHTTPRequestHandler):
         return self._send(200, PAGE, "text/html; charset=utf-8")
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", "8000"))
-    print(f"LongTail agent on :{port}")
-    ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
+    if "--agent-once" in sys.argv:  # one autonomous pass, JSON to stdout
+        print(json.dumps(agent_scan(), indent=2))
+    elif "--agent-loop" in sys.argv:  # headless agent, no web server
+        print(f"LongTail autonomous agent: {WATCHLIST} every {WATCH_INTERVAL}s")
+        _agent_loop()
+    else:
+        start_agent()
+        port = int(os.getenv("PORT", "8000"))
+        print(f"LongTail agent on :{port} (autonomous watch: {WATCHLIST})")
+        ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()

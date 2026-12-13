@@ -16,7 +16,7 @@ pool liquidity versus market cap.
 <img src="superteam-coingecko-mobile-full.png" width="390" alt="LongTail agent on mobile — CoinGecko-style live price, market stats, Solana onchain checks and grounded memo">
 
 Live demo: https://longtail-coingecko-agent-production.up.railway.app
-Demo video: https://youtu.be/u-zS1D1pDUQ
+Demo video: https://youtu.be/RYkBNy6-mo8
 
 ## Run it
 
@@ -25,7 +25,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 19 tests
+python3 -m unittest -v # 23 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):
@@ -34,7 +34,26 @@ Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):
 docker build -t longtail . && docker run -p 8000:8000 longtail
 ```
 
-API: `GET /api/bonk`, `GET /api/jupiter-exchange-solana`, `GET /healthz`.
+API: `GET /api/bonk`, `GET /api/jupiter-exchange-solana`, `GET /api/agent`
+(autonomous watch agent status), `GET /healthz`.
+
+## Autonomous watch agent
+
+The agent does not only wait for a human query. In server mode it runs
+an autonomous loop (`AGENT_WATCH=1`, default on): every
+`AGENT_INTERVAL_SECONDS` (default 1800, minimum 300) it scans the
+`AGENT_WATCHLIST` (default `BONK,JUP,PYTH,WIF`) end to end — CoinGecko
+market data, GeckoTerminal pools, Solana RPC — decides an action per
+token from the grounded flags (`ESCALATE` on a risk flag, `WATCH_ONLY`
+on a watch flag, `NO_RED_FLAG` otherwise; never a buy signal), records
+every scan, and raises an alert whenever a verdict changes. Scans are
+sequential and paced through the same cache/retry path as the UI, so
+the agent never hammers CoinGecko or public RPCs; a failed scan is
+recorded honestly as an error entry, never fabricated. Status, latest
+decisions and alerts: `GET /api/agent` and the "Autonomous watch agent"
+panel on the live page. Headless modes: `python3 app.py --agent-once`
+(one pass, JSON to stdout) and `python3 app.py --agent-loop`. The
+agent never trades and never moves funds.
 
 ## How CoinGecko API is used
 
