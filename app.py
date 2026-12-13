@@ -166,22 +166,85 @@ def cg(path, ttl=None):
 
 _LIQ_CACHE = {}
 def gt(path):
-    """GeckoTerminal (CoinGecko onchain) GET, cached 5 min, one try."""
+    """GeckoTerminal (CoinGecko onchain) GET, cached 5 min. Best-effort
+    hardening: one retry on 429/5xx, stale cache served instead of an
+    error whenever we have one — a transient GT failure must not
+    blank the liquidity/discovery legs."""
     hit = _LIQ_CACHE.get(path)
     if hit and time.time() - hit[0] < 300:
         return hit[1]
-    req = urllib.request.Request(GT + path, headers={
-        "User-Agent": "LongTailAgent/1.0", "Accept": "application/json"})
-    with _open(req, timeout=15) as r:
-        data = json.load(r)
-    _LIQ_CACHE[path] = (time.time(), data)
-    return data
+    last = None
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(GT + path, headers={
+                "User-Agent": "LongTailAgent/1.0", "Accept": "application/json"})
+            with _open(req, timeout=15) as r:
+                data = json.load(r)
+            _LIQ_CACHE[path] = (time.time(), data)
+            return data
+        except urllib.error.HTTPError as e:
+            last = e
+            if attempt == 0 and (e.code == 429 or e.code >= 500):
+                time.sleep(2); continue
+            break
+        except Exception as e:
+            last = e; break
+    if hit:
+        return hit[1]
+    raise last
 
-def dex_liquidity(mint):
-    """Real DEX pool liquidity for the mint via GeckoTerminal:
-    total reserve across pools + the deepest pools (name/DEX/reserve)."""
-    tok = gt(f"/networks/solana/tokens/{mint}")["data"]["attributes"]
-    pools = gt(f"/networks/solana/tokens/{mint}/pools?page=1").get("data") or []
+# CoinGecko platform id -> GeckoTerminal network id. Solana stays the
+# deepest lane (RPC authority/holders); other chains still get real
+# GeckoTerminal liquidity + CoinGecko MCP holder/GT depth, so the
+# agent is useful for any listed token, not only Solana mints.
+PLATFORM_NETWORKS = {
+    "solana": "solana", "ethereum": "eth",
+    "binance-smart-chain": "bsc", "polygon-pos": "polygon_pos",
+    "arbitrum-one": "arbitrum", "base": "base",
+    "avalanche": "avax", "optimistic-ethereum": "optimism",
+    "fantom": "fantom", "cronos": "cronos", "sui": "sui",
+    "ton": "ton", "near-protocol": "near", "tron": "tron",
+    "aptos": "aptos",
+}
+CHAIN_EXPLORERS = {
+    "solana": "https://solscan.io/token/{a}",
+    "eth": "https://etherscan.io/token/{a}",
+    "bsc": "https://bscscan.com/token/{a}",
+    "polygon_pos": "https://polygonscan.com/token/{a}",
+    "arbitrum": "https://arbiscan.io/token/{a}",
+    "base": "https://basescan.org/token/{a}",
+    "avax": "https://snowtrace.io/token/{a}",
+    "optimism": "https://optimistic.etherscan.io/token/{a}",
+}
+EVM_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+
+def pick_chain(platforms):
+    """(platform, gt_network, address) — Solana first, else the first
+    mappable platform with an address. (None, None, '') if none."""
+    platforms = platforms or {}
+    for plat in ["solana"] + [k for k in PLATFORM_NETWORKS if k != "solana"]:
+        addr = platforms.get(plat) or ""
+        if addr:
+            return plat, PLATFORM_NETWORKS[plat], addr
+    return None, None, ""
+
+def dex_liquidity(mint, network="solana"):
+    """Real DEX pool liquidity via GeckoTerminal: total reserve +
+    deepest pools. Token-attrs and pools legs fail independently:
+    if one leg is down the other still answers (total reserve falls
+    back to the sum of pool reserves), never a fabricated number."""
+    tok, tok_err = {}, None
+    try:
+        tok = gt(f"/networks/{network}/tokens/{mint}")["data"]["attributes"]
+    except Exception as e:
+        tok_err = e
+    pools, pools_err = [], None
+    try:
+        pools = gt(f"/networks/{network}/tokens/{mint}/pools?page=1").get("data") or []
+    except Exception as e:
+        pools_err = e
+    if tok_err and pools_err:
+        raise tok_err
     rows = []
     for pool in pools:
         a = pool.get("attributes") or {}
@@ -190,7 +253,7 @@ def dex_liquidity(mint):
         rows.append({"name": a.get("name", ""), "dex": dex,
                      "reserve_usd": float(a.get("reserve_in_usd") or 0),
                      "volume_24h_usd": float((a.get("volume_usd") or {}).get("h24") or 0),
-                     "url": f"https://www.geckoterminal.com/solana/pools/{addr}" if addr else ""})
+                     "url": f"https://www.geckoterminal.com/{network}/pools/{addr}" if addr else ""})
     rows.sort(key=lambda r: r["reserve_usd"], reverse=True)
     # Token attrs carry no transactions; pool attrs do. Aggregate the
     # first pools page honestly (labelled top-pools in the UI).
@@ -199,14 +262,16 @@ def dex_liquidity(mint):
     def _sum(k):
         vals = [t[k] for t in txs if t.get(k) is not None]
         return sum(vals) if vals else None
-    return {"total_reserve_usd": float(tok.get("total_reserve_in_usd") or 0),
+    total_reserve = float(tok.get("total_reserve_in_usd") or 0) or \
+        sum(r["reserve_usd"] for r in rows)
+    return {"total_reserve_usd": total_reserve, "network": network,
             "dex_volume_24h_usd": float((tok.get("volume_usd") or {}).get("h24") or 0),
             "dex_txns_24h": {"buys": _sum("buys"), "sells": _sum("sells"),
                              "buyers": _sum("buyers"), "sellers": _sum("sellers")},
             "dex_price_change_24h": None,
             "top_pools": rows[:3], "pools_seen": len(rows),
-            "url": f"https://www.geckoterminal.com/solana/tokens/{mint}",
-            "source": "GeckoTerminal API /networks/solana/tokens/{mint} + /pools"}
+            "url": f"https://www.geckoterminal.com/{network}/tokens/{mint}",
+            "source": f"GeckoTerminal API /networks/{network}/tokens/{{mint}} + /pools"}
 
 def rpc(method, params, urls=None, timeout=20):
     # Public RPCs rate-limit (429). Try each endpoint once, then stop —
@@ -344,15 +409,38 @@ def conviction_score(m, onchain, liquidity=None, depth=None, mcp=None, flags=Non
     parts=[]
     def add(name, pts, mx, why):
         parts.append({"component":name,"points":round(pts,1),"max":mx,"why":why})
+    mcp_top5 = None
+    if mcp and mcp.get("top_holders"):
+        shares=[h["share_pct"] for h in mcp["top_holders"][:5]
+                if h.get("share_pct") is not None]
+        if shares: mcp_top5=round(sum(shares),2)
     if onchain:
         add("authority", (0 if onchain["mint_authority"] else 10)+(0 if onchain["freeze_authority"] else 10), 20,
             "mint/freeze authority revoked = 10 each")
         t5=onchain.get("top5_share_pct")
-        add("holder concentration", 0 if t5 is None else max(0,15*(1-t5/100)), 15,
-            "top-5 share missing from RPC" if t5 is None else f"top 5 hold {t5}%")
+        if t5 is None and mcp_top5 is not None:
+            t5=mcp_top5
+            add("holder concentration", max(0,15*(1-t5/100)), 15,
+                f"top 5 hold {t5}% (CoinGecko MCP fallback; RPC holders missing)")
+        else:
+            add("holder concentration", 0 if t5 is None else max(0,15*(1-t5/100)), 15,
+                "top-5 share missing from RPC and MCP" if t5 is None else f"top 5 hold {t5}%")
+    elif mcp:
+        # Non-Solana chain: no mint/freeze authority read exists, so the
+        # security leg is grounded in MCP verified + honeypot instead,
+        # labelled as such (unknown honeypot = half, never assumed safe).
+        sec=(10 if mcp.get("gt_verified") else 0)+\
+            (10 if mcp.get("is_honeypot") is False else
+             5 if mcp.get("is_honeypot") is None else 0)
+        add("authority/security", sec, 20,
+            "GT verified + honeypot flag (CoinGecko MCP; no Solana authority read on this chain)")
+        add("holder concentration",
+            0 if mcp_top5 is None else max(0,15*(1-mcp_top5/100)), 15,
+            "top-5 share missing from MCP" if mcp_top5 is None
+            else f"top 5 hold {mcp_top5}% (CoinGecko MCP)")
     else:
-        add("authority",0,20,"no Solana onchain read this run")
-        add("holder concentration",0,15,"no Solana onchain read this run")
+        add("authority",0,20,"no onchain read this run")
+        add("holder concentration",0,15,"no onchain read this run")
     mcap=m.get("market_cap") or 0
     reserve=(liquidity or {}).get("total_reserve_usd") or 0
     add("DEX liquidity", min(20, 20*(reserve/mcap)/0.05) if mcap and reserve else 0, 20,
@@ -388,6 +476,19 @@ def _resolve_coin(raw):
     q = (raw or "").strip().lstrip("$")
     if MINT_RE.match(q):  # Solana mint address pasted by the judge
         return cg(f"/coins/solana/contract/{q}" + _COIN_Q)
+    if EVM_RE.match(q):  # EVM contract: Ethereum first, then other majors
+        last = None
+        for plat in ("ethereum", "binance-smart-chain", "base",
+                     "polygon-pos", "arbitrum-one"):
+            try:
+                return cg(f"/coins/{plat}/contract/{q}" + _COIN_Q)
+            except urllib.error.HTTPError as e:
+                last = e
+                if e.code != 404:
+                    raise
+        raise RuntimeError(
+            f"No CoinGecko coin matches contract \u201c{q}\u201d on "
+            "Ethereum/BSC/Base/Polygon/Arbitrum — try a ticker or coin id.") from last
     coin_id = re.sub(r"[^a-z0-9\-]", "", q.lower())[:80] or "solana"
     coin_id = ALIASES.get(coin_id, coin_id)
     try:
@@ -418,7 +519,7 @@ def _comparables(coin_id, cats):
         listing = cg("/coins/categories/list")
         by_name = {c["name"]: c["category_id"] for c in listing}
     except Exception:
-        return [], ""
+        by_name = {}
     def score(name):
         low = name.lower()
         if any(b in low for b in _BROAD):
@@ -427,7 +528,7 @@ def _comparables(coin_id, cats):
             if pref in low:
                 return i
         return 50
-    for name in sorted([c for c in cats if c in by_name], key=score)[:3]:
+    for name in sorted([c for c in cats if c in by_name], key=score):
         if score(name) == 99:
             continue
         try:
@@ -443,6 +544,17 @@ def _comparables(coin_id, cats):
                  for r in rows if r["id"] != coin_id][:5]
         if peers:
             return peers, name
+    try:  # category leg empty/down: market leaders still ground the memo
+        rows = cg("/coins/markets?vs_currency=usd&order=market_cap_desc"
+                  "&per_page=8&page=1", ttl=1800)
+        peers = [{"id": r["id"], "symbol": r["symbol"], "price_usd": r["current_price"],
+                  "market_cap": r["market_cap"],
+                  "change_24h": r.get("price_change_percentage_24h")}
+                 for r in rows if r["id"] != coin_id][:5]
+        if peers:
+            return peers, "Market leaders (category fallback)"
+    except Exception:
+        pass
     return [], ""
 
 def _chart_depth(coin_id):
@@ -493,6 +605,7 @@ def _ticker_depth(coin_id):
             "top3_share_pct": round(100 * sum(r["volume_24h_usd"] for r in rows[:3]) / total, 2),
             "median_spread_pct": round(statistics.median(spreads), 4) if spreads else None,
             "green_trust_markets": sum(1 for r in rows if r["trust_score"] == "green"),
+            "trust_scored_markets": sum(1 for r in rows if r["trust_score"]),
             "stale_or_anomaly_markets": sum(1 for r in rows if r["is_stale"] or r["is_anomaly"]),
             "top_markets": rows[:5],
             "source": "CoinGecko API /coins/{id}/tickers"}
@@ -563,28 +676,31 @@ def _num(v):
     except (TypeError, ValueError):
         return None
 
-def mcp_depth(mint):
+def mcp_depth(mint, network="solana"):
     """Onchain depth only the CoinGecko MCP execute tool reaches in one
     call: token info (GT Score, verified, honeypot, developer holding,
     holder count + distribution), top-10 holders with labels, and the
     30d holders chart. Best-effort: caller records failure honestly."""
     if os.getenv("COINGECKO_MCP", "1") == "0":
         raise RuntimeError("CoinGecko MCP disabled by COINGECKO_MCP=0")
-    if not MINT_RE.match(mint or ""):
-        raise RuntimeError("CoinGecko MCP depth needs a valid Solana mint")
-    hit = _MCP_CACHE.get(mint)
+    if not (MINT_RE.match(mint or "") or EVM_RE.match(mint or "")):
+        raise RuntimeError("CoinGecko MCP depth needs a valid contract address")
+    if not re.match(r"^[a-z0-9_]+$", network or ""):
+        raise RuntimeError("CoinGecko MCP depth needs a valid network id")
+    cache_key = (network, mint)
+    hit = _MCP_CACHE.get(cache_key)
     if hit and time.time() - hit[0] < 1800:
         return hit[1]
     with _MCP_LOCK:
-        hit = _MCP_CACHE.get(mint)
+        hit = _MCP_CACHE.get(cache_key)
         if hit and time.time() - hit[0] < 1800:
             return hit[1]
         code = f"""
 async function run(client) {{
-  const info = await client.onchain.networks.tokens.info.get('{mint}', {{ network: 'solana' }});
+  const info = await client.onchain.networks.tokens.info.get('{mint}', {{ network: '{network}' }});
   const a: Record<string, any> = info.data?.attributes ?? {{}};
-  const holders = await client.onchain.networks.tokens.topHolders.get('{mint}', {{ network: 'solana', holders: '10' }});
-  const chart = await client.onchain.networks.tokens.holdersChart.get('{mint}', {{ network: 'solana', days: '30' }});
+  const holders = await client.onchain.networks.tokens.topHolders.get('{mint}', {{ network: '{network}', holders: '10' }});
+  const chart = await client.onchain.networks.tokens.holdersChart.get('{mint}', {{ network: '{network}', days: '30' }});
   return {{
     gt_score: a.gt_score ?? null, gt_score_details: a.gt_score_details ?? null,
     gt_verified: a.gt_verified ?? null, is_honeypot: a.is_honeypot ?? null,
@@ -595,7 +711,12 @@ async function run(client) {{
   }};
 }}
 """
-        raw = _mcp_execute(code) or {}
+        try:
+            raw = _mcp_execute(code) or {}
+        except Exception:
+            if hit:  # stale MCP depth beats a blank leg
+                return hit[1]
+            raise
         holders = raw.get("holders") or {}
         dist = holders.get("distribution_percentage") or {}
         top = [{"rank": h.get("rank"), "address": h.get("address", ""),
@@ -622,11 +743,12 @@ async function run(client) {{
             "top10_share_pct": round(sum(h["share_pct"] or 0 for h in top), 2) if top else None,
             "holders_chart_points": len(series),
             "holders_trend_30d_pct": trend,
+            "network": network,
             "source": "CoinGecko MCP execute: onchain.networks.tokens.info.get + "
-                      "topHolders.get + holdersChart.get (solana)",
+                      f"topHolders.get + holdersChart.get ({network})",
             "server": MCP_URL,
         }
-        _MCP_CACHE[mint] = (time.time(), out)
+        _MCP_CACHE[cache_key] = (time.time(), out)
         return out
 
 # --- CoinGecko Pools Megafilter + pool discovery ---------------------------
@@ -680,13 +802,13 @@ def _pool_row(item, included):
             "fdv_usd": _num(a.get("fdv_usd")),
             "pool_created_at": a.get("pool_created_at")}
 
-def megafilter_screen(mint=None, reserve_min=10000, volume_min=10000):
+def megafilter_screen(mint=None, reserve_min=10000, volume_min=10000, network="solana"):
     """One Megafilter page: Solana pools passing a reserve+volume
     quality floor, deepest first, and where this token's pool sits in
     that screen. Analyst+ only; returns the honest status otherwise."""
     if not megafilter_eligible():
         return {"status": megafilter_status(), "pools": [], "match": None}
-    path = ("/onchain/pools/megafilter?page=1&networks=solana"
+    path = (f"/onchain/pools/megafilter?page=1&networks={network}"
             f"&reserve_in_usd_min={int(reserve_min)}"
             f"&h24_volume_usd_min={int(volume_min)}"
             "&sort=reserve_in_usd_desc&include=base_token,dex")
@@ -701,7 +823,7 @@ def megafilter_screen(mint=None, reserve_min=10000, volume_min=10000):
                 match = {"rank_in_screen": rank, **p}
                 break
     return {"status": megafilter_status(), "screen": {
-                "network": "solana", "reserve_min_usd": reserve_min,
+                "network": network, "reserve_min_usd": reserve_min,
                 "volume_24h_min_usd": volume_min,
                 "sort": "reserve_in_usd_desc", "pools_seen": len(pools)},
             "pools": pools[:10], "match": match,
@@ -757,9 +879,11 @@ def analyze(raw):
         "sentiment_up_pct": d.get("sentiment_votes_up_percentage"),
         "watchlist_users": d.get("watchlist_portfolio_users"),
     }
-    mint = (d.get("platforms") or {}).get("solana") or ""
+    platforms_all = d.get("platforms") or {}
+    platform, network, mint = pick_chain(platforms_all)
+    solana_mint = platforms_all.get("solana") or ""
     onchain, onchain_error = None, None
-    if mint:
+    if network == "solana" and mint:
         try:
             onchain = solana_onchain(mint)
         except Exception as e:  # honest partial result, never fabricated
@@ -769,24 +893,49 @@ def analyze(raw):
     liquidity, liquidity_error = None, None
     if mint:
         try:
-            liquidity = dex_liquidity(mint)
+            liquidity = dex_liquidity(mint, network)
         except Exception as e:  # honest partial result, never fabricated
             liquidity_error = str(e)
     depth = market_depth(coin_id)
     mcp, mcp_error = None, None
     if mint:
         try:
-            mcp = mcp_depth(mint)
+            mcp = mcp_depth(mint, network)
         except Exception as e:  # honest partial result, never fabricated
             mcp_error = str(e)
     mega, mega_error = None, None
     if mint:
         try:
-            mega = megafilter_screen(mint)
+            mega = megafilter_screen(mint, network=network)
         except Exception as e:  # honest partial result, never fabricated
             mega_error = str(e)
+    if onchain and onchain.get("top5_share_pct") is None and mcp \
+            and mcp.get("top_holders"):
+        shares=[h["share_pct"] for h in mcp["top_holders"][:5]
+                if h.get("share_pct") is not None]
+        if shares:
+            onchain=dict(onchain)
+            onchain["top5_share_pct"]=round(sum(shares),2)
+            onchain["top5_source"]="CoinGecko MCP top holders (RPC holders missing)"
     flags = risk_flags(market, onchain, liquidity, depth, mcp)
     score = conviction_score(market, onchain, liquidity, depth, mcp, flags)
+    # Data completeness: best-effort legs are named, not hidden — the
+    # judge/user sees exactly which sources answered this run.
+    legs = {"market": True, "comparables": bool(comparables),
+            "chart_30d": bool(depth.get("chart_30d")),
+            "tickers": bool(depth.get("tickers")),
+            "dex_liquidity": bool(liquidity), "mcp_depth": bool(mcp),
+            "onchain_rpc": bool(onchain) if network == "solana" else None}
+    applicable = {k: v for k, v in legs.items() if v is not None}
+    completeness = {
+        "legs": legs,
+        "returned": sum(1 for v in applicable.values() if v),
+        "applicable": len(applicable),
+        "pct": round(100 * sum(1 for v in applicable.values() if v)
+                     / len(applicable)) if applicable else 0,
+        "missing": [k for k, v in applicable.items() if not v],
+        "note": "Best-effort legs that did not return are listed in "
+                "missing; figures are never fabricated to fill them."}
     platforms = {k:v for k,v in (d.get("platforms") or {}).items() if v}
     verdict = ("CAUTION" if any(f["level"] == "risk" for f in flags)
                else "WATCH" if any(f["level"] == "watch" for f in flags) else "CLEAN CHECKS")
@@ -811,7 +960,11 @@ def analyze(raw):
         else:
             seg.append(("holder concentration was not returned by the public RPC this run. ", None))
     elif not mint:
-        seg.append(("CoinGecko lists no Solana mint for this coin, so no onchain check was possible. ", None))
+        seg.append(("CoinGecko lists no mappable contract for this coin, so no onchain check was possible. ", None))
+    elif network != "solana":
+        seg.append((f"Onchain lane is {platform} ({network}) contract "
+                    f"{mint[:6]}…{mint[-6:]} via GeckoTerminal + CoinGecko MCP "
+                    "(no Solana authority read on this chain). ", None))
     else:
         seg.append((f"Solana RPC check failed honestly: {onchain_error}. ", None))
     if liquidity:
@@ -859,7 +1012,7 @@ def analyze(raw):
     if mega and mega.get("pools"):
         scr = mega["screen"]
         seg.append(("CoinGecko Megafilter screen: ", None))
-        seg.append((f"{scr['pools_seen']} Solana pools pass the "
+        seg.append((f"{scr['pools_seen']} {scr.get('network','solana')} pools pass the "
                     f"${scr['reserve_min_usd']:,.0f} reserve + "
                     f"${scr['volume_24h_min_usd']:,.0f} volume floor",
                     "https://docs.coingecko.com/reference/onchain-pools-overview"))
@@ -878,6 +1031,10 @@ def analyze(raw):
                     "https://docs.coingecko.com/websocket"))
         seg.append((f" via {stream_latest['channel']}. ", None))
     seg.append((f"Conviction score {score['score']}/100 ({score['tier']}, grounded components in the score field). ", None))
+    seg.append((f"Data completeness {completeness['returned']}/"
+                f"{completeness['applicable']} legs"
+                + (f" (missing: {', '.join(completeness['missing'])})"
+                   if completeness["missing"] else "") + ". ", None))
     seg.append(("Flags: " + " ".join(f["text"] for f in flags), None))
     memo = "".join(t for t, _ in seg)
     memo_html = "".join(
@@ -886,7 +1043,12 @@ def analyze(raw):
     return {
         "coin": {"id": d["id"], "name": d["name"], "symbol": d["symbol"],
                  "categories": cats[:4], "rank": d.get("market_cap_rank"), "image": (d.get("image") or {}).get("large", "")},
-        "market": market, "solana_mint": mint, "onchain": onchain,
+        "market": market, "solana_mint": solana_mint,
+        "chain": {"platform": platform, "network": network,
+                  "contract": mint,
+                  "explorer": (CHAIN_EXPLORERS.get(network, "").format(a=mint)
+                               if mint else "")},
+        "completeness": completeness, "onchain": onchain,
         "onchain_error": onchain_error, "comparables": comparables,
         "comparables_category": comparables_category,
         "liquidity": liquidity, "liquidity_error": liquidity_error,
@@ -1458,21 +1620,22 @@ footer{color:#808a9d;margin-top:30px;font-size:13px;line-height:1.7;overflow-wra
 </style></head><body>
 <header class="topbar"><div class="topbar-in">
 <span class="logo"><span class="dot">L</span>LongTail</span>
-<span class="tag">Solana token due diligence</span>
+<span class="tag">Token due diligence · Solana + EVM</span>
 <span class="live"><i></i>LIVE</span></div></header>
 <main>
-<h1>Check a Solana token before you trust it</h1>
-<p class="sub">Live CoinGecko market data plus a direct Solana onchain read — mint and freeze
-authority, supply, holder concentration. Every number traceable to its source.</p>
+<h1>Check a token before you trust it</h1>
+<p class="sub">Live CoinGecko market data plus onchain reads — Solana mint/freeze
+authority and holders, DEX liquidity and MCP depth on Solana and EVM chains.
+Every number traceable to its source, missing legs named honestly.</p>
 <p class="attr">Data powered by <a href="https://www.coingecko.com/en/api?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="coingecko" src="__CG_LOGO__" alt="CoinGecko logo" height="28" onerror="this.style.display='none'"> <span class="wm">CoinGecko</span></a>
 · On-chain data powered by <a href="https://www.geckoterminal.com?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="geckoterminal" src="__GT_LOGO__" alt="GeckoTerminal logo" height="28" onerror="this.style.display='none'"> <span class="wm">GeckoTerminal</span></a></p>
 <div class="bar"><form class="search" id="f">
-<input id="c" value="bonk" placeholder="Ticker, mint address, or coin id — e.g. JUP" aria-label="Ticker, Solana mint address, or CoinGecko coin id" autocomplete="off" spellcheck="false">
+<input id="c" value="bonk" placeholder="Ticker, contract address, or coin id — e.g. JUP or PEPE" aria-label="Ticker, contract address, or CoinGecko coin id" autocomplete="off" spellcheck="false">
 <button type="submit">Analyze</button></form></div>
 <div class="chips"><span>Trending:</span>
 <button data-c="BONK">BONK</button><button data-c="JUP">JUP</button>
 <button data-c="PYTH">PYTH</button><button data-c="WIF">WIF</button>
-<button data-c="SOL">SOL</button></div>
+<button data-c="SOL">SOL</button><button data-c="PEPE">PEPE (ETH)</button><button data-c="LINK">LINK</button></div>
 <div id="out"></div>
 <section class="card" id="streamcard"><h2>CoinGecko WebSocket stream</h2><p class="note" id="streamnote">Loading stream status…</p><div id="streamout"></div></section>
 <section class="card" id="agentcard"><h2>Autonomous watch agent</h2><p class="note" id="agentnote">Loading agent status…</p><div id="agentout"></div></section>
@@ -1521,6 +1684,7 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
  </section>
  <section class="card verdict ${vcls}"><div class="vtitle">Verdict — ${esc(x.verdict)}${x.score?` · Conviction ${x.score.score}/100 (${esc(x.score.tier)})`:''}</div>
   ${x.score?`<dl class="stats">${x.score.components.map(k=>`<div class="stat"><dt>${esc(k.component)}</dt><dd>${k.points} / ${k.max} · ${esc(k.why)}</dd></div>`).join('')}</dl><p class="note">${esc(x.score.note)}</p>`:''}
+  ${x.completeness?`<p class="note">Data completeness: <b>${x.completeness.returned}/${x.completeness.applicable} legs (${x.completeness.pct}%)</b>${x.completeness.missing.length?' · missing: '+esc(x.completeness.missing.join(', '))+' — named, never fabricated':''}${x.chain&&x.chain.network?' · onchain lane: '+esc(x.chain.platform)+' ('+esc(x.chain.network)+')':''}</p>`:''}
   <p class="memo">${x.memo_html||esc(x.memo)}</p></section>
  <section class="card"><h2>Risk flags</h2>
   ${x.flags.map(f=>`<div class="flag ${esc(f.level)}"><i></i><span>${esc(f.text)}</span></div>`).join('')}</section>
@@ -1537,7 +1701,7 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
    ${o.top_holders.map(h=>`<tr><td class="mono">${esc(h.account.slice(0,6))}…${esc(h.account.slice(-6))}</td>
    <td>${num(h.ui_amount)}</td><td>${h.share_pct==null?'—':h.share_pct+'%'}</td></tr>`).join('')}</table></div>`:''}
   <p class="note" style="margin:14px 0 0"><a href="${esc(o.explorer)}" target="_blank" rel="noopener">View mint on Solscan ↗</a></p></section>`
- :`<section class="card"><h2>Solana onchain</h2><p class="note">${x.solana_mint?'RPC check failed honestly: '+esc(x.onchain_error||''):'CoinGecko lists no Solana mint for this coin, so no onchain check was possible.'}</p></section>`}
+ :`<section class="card"><h2>Onchain${x.chain&&x.chain.platform?' — '+esc(x.chain.platform):''}</h2>${x.chain&&x.chain.contract?`<div class="mintbox"><div class="lbl">Contract address (${esc(x.chain.network)})</div><div class="mono">${esc(x.chain.contract)}</div></div><p class="note" style="margin:12px 0 0">${x.chain.network==='solana'?'RPC check failed honestly: '+esc(x.onchain_error||''):'Authority read is Solana-only; this chain is checked via GeckoTerminal liquidity + CoinGecko MCP depth below.'}${x.chain.explorer?' <a href="'+esc(x.chain.explorer)+'" target="_blank" rel="noopener">View contract on explorer ↗</a>':''}</p>`:'<p class="note">CoinGecko lists no mappable contract for this coin, so no onchain check was possible.</p>'}</section>`}
  ${x.liquidity?`<section class="card"><h2>DEX liquidity</h2>
   <dl class="stats">
    <div class="stat"><dt>Total Pool Reserve</dt><dd>${fmt(x.liquidity.total_reserve_usd,0)}</dd></div>
@@ -1549,7 +1713,7 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
    ${x.liquidity.top_pools.map(k=>`<tr><td>${k.url?`<a href="${esc(k.url)}" target="_blank" rel="noopener">${esc(k.name)}</a>`:esc(k.name)}</td>
    <td>${esc(k.dex)}</td><td>${fmt(k.reserve_usd,0)}</td><td>${fmt(k.volume_24h_usd,0)}</td></tr>`).join('')}</table></div>`:''}
   <p class="note" style="margin:14px 0 0"><a href="${esc(x.liquidity.url)}" target="_blank" rel="noopener">View pools on GeckoTerminal ↗</a></p></section>`
- :`<section class="card"><h2>DEX liquidity</h2><p class="note">${x.solana_mint?'GeckoTerminal pool data was not returned this run.':'No Solana mint, so no DEX pool check was possible.'}</p></section>`}
+ :`<section class="card"><h2>DEX liquidity</h2><p class="note">${x.chain&&x.chain.contract?'GeckoTerminal pool data was not returned this run.':'No mappable contract, so no DEX pool check was possible.'}</p></section>`}
  <section class="card"><h2>CoinGecko market depth</h2>
   ${x.depth&&x.depth.chart_30d?`<dl class="stats">
    <div class="stat"><dt>30d Return (market_chart)</dt><dd>${x.depth.chart_30d.return_30d_pct>=0?'+':''}${x.depth.chart_30d.return_30d_pct.toFixed(1)}%</dd></div>
@@ -1558,7 +1722,7 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
    <div class="stat"><dt>Daily Volatility (30d)</dt><dd>${x.depth.chart_30d.daily_volatility_pct==null?'—':x.depth.chart_30d.daily_volatility_pct.toFixed(1)+'%'}</dd></div>
   </dl>`:'<p class="note">30d market_chart depth was not returned by CoinGecko this run.</p>'}
   ${x.depth&&x.depth.tickers?`<dl class="stats">
-   <div class="stat"><dt>Markets Reporting Volume (tickers)</dt><dd>${num(x.depth.tickers.markets_seen)} · ${num(x.depth.tickers.green_trust_markets)} green trust</dd></div>
+   <div class="stat"><dt>Markets Reporting Volume (tickers)</dt><dd>${num(x.depth.tickers.markets_seen)} · ${num(x.depth.tickers.green_trust_markets)} green trust of ${num(x.depth.tickers.trust_scored_markets)} scored</dd></div>
    <div class="stat"><dt>Top Market Volume Share</dt><dd>${x.depth.tickers.top_market_share_pct.toFixed(1)}% (top 3: ${x.depth.tickers.top3_share_pct.toFixed(1)}%)</dd></div>
    <div class="stat"><dt>Median Bid-Ask Spread (top 10)</dt><dd>${x.depth.tickers.median_spread_pct==null?'—':x.depth.tickers.median_spread_pct.toFixed(2)+'%'}</dd></div>
   </dl>
@@ -1582,11 +1746,11 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
    ${x.mcp.top_holders.map(h=>`<tr><td class="mono">${esc((h.address||'').slice(0,6))}…${esc((h.address||'').slice(-6))}</td>
    <td>${esc(h.label||'—')}</td><td>${h.share_pct==null?'—':h.share_pct.toFixed(2)+'%'}</td><td>${fmt(h.value_usd,0)}</td></tr>`).join('')}</table></div>`:''}
   <p class="note" style="margin:14px 0 0">Via the CoinGecko MCP <b>execute</b> tool (token info + top holders + holders chart), cached 30 min.</p>`
-  :`<p class="note">${x.solana_mint?'CoinGecko MCP depth was not returned this run.':'No Solana mint, so no MCP onchain depth was possible.'}</p>`}
+  :`<p class="note">${x.chain&&x.chain.contract?'CoinGecko MCP depth was not returned this run.':'No mappable contract, so no MCP onchain depth was possible.'}</p>`}
  </section>
  <section class="card"><h2>CoinGecko Megafilter pool screen</h2>
   ${x.megafilter&&x.megafilter.pools&&x.megafilter.pools.length?`<dl class="stats">
-   <div class="stat"><dt>Screen</dt><dd>Solana pools · reserve ≥ ${fmt(x.megafilter.screen.reserve_min_usd,0)} · 24h volume ≥ ${fmt(x.megafilter.screen.volume_24h_min_usd,0)}</dd></div>
+   <div class="stat"><dt>Screen</dt><dd>${esc(x.megafilter.screen.network||'solana')} pools · reserve ≥ ${fmt(x.megafilter.screen.reserve_min_usd,0)} · 24h volume ≥ ${fmt(x.megafilter.screen.volume_24h_min_usd,0)}</dd></div>
    <div class="stat"><dt>Pools Passing (top page)</dt><dd>${num(x.megafilter.screen.pools_seen)}</dd></div>
    <div class="stat"><dt>This Token in Screen</dt><dd>${x.megafilter.match?'#'+x.megafilter.match.rank_in_screen+' by reserve ('+esc(x.megafilter.match.name||'')+')':'Not in top screened page'}</dd></div>
   </dl>
@@ -1607,7 +1771,7 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
  <section class="card"><h2>Sources</h2><p class="src">${x.sources.map(esc).join('<br>')}</p>
   <p class="attr">Data powered by <a href="https://www.coingecko.com/en/api?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="coingecko" src="__CG_LOGO__" alt="CoinGecko logo" height="28" onerror="this.style.display='none'"> <span class="wm">CoinGecko</span></a>
   · On-chain data powered by <a href="https://www.geckoterminal.com?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="geckoterminal" src="__GT_LOGO__" alt="GeckoTerminal logo" height="28" onerror="this.style.display='none'"> <span class="wm">GeckoTerminal</span></a></p></section>`;
- }catch(e){out.innerHTML=`<div class="card err">Could not analyze “${esc(id)}”: ${esc(e.message)} Try a ticker like <b>JUP</b>, a Solana mint address, or a coin id like <b>bonk</b>.</div>`}}
+ }catch(e){out.innerHTML=`<div class="card err">Could not analyze “${esc(id)}”: ${esc(e.message)} Try a ticker like <b>JUP</b> or <b>PEPE</b>, a contract address, or a coin id like <b>bonk</b>.</div>`}}
 document.getElementById('f').onsubmit=e=>{e.preventDefault();run(c.value.trim())};
 document.querySelectorAll('.chips button').forEach(b=>b.onclick=()=>{c.value=b.dataset.c;run(b.dataset.c)});
 run('bonk');
@@ -1663,25 +1827,57 @@ discovery();setInterval(discovery,300000);
 LOGO_ASSETS = {"coingecko-logo.svg": "image/svg+xml",
                "coingecko-logo.png": "image/png",
                "geckoterminal-logo.svg": "image/svg+xml",
-               "geckoterminal-logo.png": "image/png"}
+               "geckoterminal-logo.png": "image/png",
+               "coingecko-logo.ico": "image/x-icon",
+               "geckoterminal-logo.ico": "image/x-icon"}
+# Until the Brand Kit SVG/PNG is dropped in, the official brand symbol
+# (site favicon, unmodified) is fetched once server-side and served
+# same-origin: hotlinking it left the attribution logo blank in
+# headless/screenshot renders and on networks that block the CDN.
+_FAVICON_CACHE = {}
+def favicon_asset(brand):
+    if brand not in ("coingecko", "geckoterminal"):
+        return None
+    hit = _FAVICON_CACHE.get(brand)
+    if hit and time.time() - hit[0] < 86400:
+        return hit[1]
+    try:
+        req = urllib.request.Request(
+            f"https://www.{brand}.com/favicon.ico",
+            headers={"User-Agent": "LongTailAgent/1.0"})
+        with _open(req, timeout=10) as r:
+            data = r.read()
+        if not data:
+            return hit[1] if hit else None
+        _FAVICON_CACHE[brand] = (time.time(), data)
+        return data
+    except Exception:
+        return hit[1] if hit else None
 _ASSET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 def logo_asset(name):
-    """(bytes, content_type) for a whitelisted brand logo, else None."""
+    """(bytes, content_type) for a whitelisted brand logo, else None.
+    Brand Kit file on disk wins; the .ico names serve the official
+    favicon symbol same-origin (see favicon_asset)."""
     if name not in LOGO_ASSETS:
         return None
     try:
         with open(os.path.join(_ASSET_DIR, name), "rb") as fh:
             return fh.read(), LOGO_ASSETS[name]
     except OSError:
-        return None
+        pass
+    if name.endswith("-logo.ico"):
+        data = favicon_asset(name[:-9])
+        if data:
+            return data, LOGO_ASSETS[name]
+    return None
 
 def logo_src(brand):
     """Brand Kit file if present, else the official favicon symbol."""
     for ext in ("svg", "png"):
         if logo_asset(f"{brand}-logo.{ext}"):
             return f"/assets/{brand}-logo.{ext}"
-    return f"https://www.{brand}.com/favicon.ico"
+    return f"/assets/{brand}-logo.ico"
 
 def render_page():
     """PAGE with attribution logos resolved server-side: Brand Kit

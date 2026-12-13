@@ -14,14 +14,14 @@ LIQ = {"total_reserve_usd":20_000_000,"dex_volume_24h_usd":1_000_000,
  "volume_24h_usd":100_000,"url":"https://www.geckoterminal.com/solana/pools/x"}],
  "pools_seen":3,"url":"https://www.geckoterminal.com/solana/tokens/x","source":"gt"}
 _real_dex_liquidity = app.dex_liquidity
-app.dex_liquidity = lambda mint: LIQ  # hermetic: no network in unit tests
+app.dex_liquidity = lambda mint, network='solana': LIQ  # hermetic: no network in unit tests
 _real_mcp_depth = app.mcp_depth
 MCP = {"gt_score":59.3,"gt_verified":True,"is_honeypot":None,
  "developer_holding_pct":0.0,"holders_count":1015298,
  "holders_distribution_pct":{"top_10":40.36},"top_holders":[],
  "top10_share_pct":40.36,"holders_chart_points":28,
  "holders_trend_30d_pct":-1.15,"source":"mcp","server":"https://mcp.api.coingecko.com/mcp"}
-app.mcp_depth = lambda mint: MCP  # hermetic: no MCP network in unit tests
+app.mcp_depth = lambda mint, network='solana': MCP  # hermetic: no MCP network in unit tests
 ONCHAIN = {"mint":"DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263","decimals":5,
  "mint_authority":None,"freeze_authority":None,"supply_ui":1000,"top_holders":[],
  "top5_share_pct":30.0,"source":"rpc","explorer":"https://solscan.io/token/x"}
@@ -45,7 +45,7 @@ class T(unittest.TestCase):
         coin=dict(COIN,platforms={})
         with patch.object(app,"cg",side_effect=[coin,[]]):
             x=app.analyze("bonk")
-        self.assertIsNone(x["onchain"]); self.assertIn("no Solana mint",x["memo"])
+        self.assertIsNone(x["onchain"]); self.assertIn("no mappable contract",x["memo"])
     def test_id_sanitized(self):
         with patch.object(app,"cg",side_effect=[COIN,[]]) as cg, patch.object(app,"solana_onchain",return_value=ONCHAIN):
             app.analyze("../../etc")
@@ -355,7 +355,7 @@ class CoinGeckoMCPDepth(unittest.TestCase):
         self.assertIs(x, y)
     def test_mcp_rejects_bad_mint_before_network(self):
         with patch.object(app, "_mcp_execute") as ex:
-            with self.assertRaisesRegex(RuntimeError, "valid Solana mint"):
+            with self.assertRaisesRegex(RuntimeError, "valid contract address"):
                 _real_mcp_depth("'; evil() //")
         ex.assert_not_called()
     def test_mcp_flags_and_memo_and_page(self):
@@ -374,7 +374,7 @@ class CoinGeckoMCPDepth(unittest.TestCase):
         self.assertTrue(any("CoinGecko MCP" in src for src in x["sources"]))
         self.assertIn("CoinGecko MCP onchain depth", app.PAGE)
     def test_mcp_failure_is_honest_not_fatal(self):
-        def boom(mint): raise RuntimeError("mcp down")
+        def boom(mint, network="solana"): raise RuntimeError("mcp down")
         with patch.object(app, "cg", side_effect=[COIN, []]), patch.object(app, "solana_onchain", return_value=ONCHAIN), patch.object(app, "mcp_depth", side_effect=boom):
             x = app.analyze("bonk")
         self.assertIsNone(x["mcp"]); self.assertIn("mcp down", x["mcp_error"])
@@ -577,7 +577,7 @@ class ConvictionScore(unittest.TestCase):
     def test_score_missing_legs_zero_honest(self):
         sc=app.conviction_score({"market_cap":0,"volume_24h":0}, None, None, None, None)
         self.assertEqual(sc["score"],0)
-        self.assertTrue(any("no Solana" in c["why"] for c in sc["components"]))
+        self.assertTrue(any("no onchain" in c["why"] for c in sc["components"]))
     def test_analyze_has_score_and_platforms(self):
         with patch.object(app,"cg",side_effect=[COIN,[]]), patch.object(app,"solana_onchain",return_value=ONCHAIN):
             x=app.analyze("bonk")
@@ -586,7 +586,7 @@ class ConvictionScore(unittest.TestCase):
     def test_render_page_resolves_logo_server_side(self):
         html=app.render_page()
         self.assertNotIn("__CG_LOGO__",html); self.assertNotIn("__GT_LOGO__",html)
-        self.assertIn("coingecko.com/favicon.ico",html)  # until Brand Kit drop-in
+        self.assertIn("/assets/coingecko-logo.ico",html)  # same-origin official symbol
         import tempfile,os
         tmp=tempfile.mkdtemp(); open(os.path.join(tmp,"coingecko-logo.svg"),"w").write("<svg/>")
         open(os.path.join(tmp,"geckoterminal-logo.svg"),"w").write("<svg/>")
@@ -594,5 +594,70 @@ class ConvictionScore(unittest.TestCase):
             html=app.render_page()
         self.assertIn("/assets/coingecko-logo.svg",html)
         self.assertIn("/assets/geckoterminal-logo.svg",html)
+
+class UsefulnessBestEffort(unittest.TestCase):
+    def test_pick_chain_solana_first_then_evm(self):
+        self.assertEqual(app.pick_chain({"ethereum":"0x"+"1"*40,
+            "solana":"DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"})[1],"solana")
+        plat,net,addr=app.pick_chain({"ethereum":"0x"+"1"*40})
+        self.assertEqual((plat,net),("ethereum","eth"))
+        self.assertEqual(app.pick_chain({}),(None,None,""))
+    def test_evm_coin_analyze_multichain(self):
+        coin=dict(COIN,id="pepe",name="Pepe",symbol="pepe",
+                  platforms={"ethereum":"0x6982508145454Ce325dDbE47a25d4ec3d2311933"})
+        with patch.object(app,"cg",side_effect=[coin,[]]):
+            x=app.analyze("pepe")
+        self.assertEqual(x["chain"]["network"],"eth")
+        self.assertEqual(x["solana_mint"],"")
+        self.assertIn("ethereum (eth)",x["memo"])
+        self.assertIn("completeness",x)
+        self.assertIsNone(x["completeness"]["legs"]["onchain_rpc"])
+    def test_holder_fallback_from_mcp_when_rpc_missing(self):
+        oc=dict(ONCHAIN,top5_share_pct=None)
+        mcp=dict(MCP,top_holders=[{"share_pct":10.0},{"share_pct":5.0}])
+        with patch.object(app,"mcp_depth",lambda mint,network="solana":mcp),\
+             patch.object(app,"cg",side_effect=[COIN,[]]),\
+             patch.object(app,"solana_onchain",return_value=oc):
+            x=app.analyze("bonk")
+        self.assertEqual(x["onchain"]["top5_share_pct"],15.0)
+        self.assertIn("MCP",x["onchain"]["top5_source"])
+    def test_score_evm_security_from_mcp(self):
+        sc=app.conviction_score({"market_cap":100_000_000,"volume_24h":5_000_000},
+            None,LIQ,{"chart_30d":{"drawdown_from_30d_high_pct":-20}},
+            dict(MCP,is_honeypot=False,
+                 top_holders=[{"share_pct":20.0}]))
+        comp={c["component"]:c for c in sc["components"]}
+        self.assertEqual(comp["authority/security"]["points"],20)
+        self.assertGreater(comp["holder concentration"]["points"],0)
+    def test_gt_stale_served_on_failure(self):
+        import time as _t
+        app._LIQ_CACHE["/x"]=(_t.time()-9999,{"old":1})
+        with patch.object(app,"_open",side_effect=RuntimeError("down")):
+            self.assertEqual(app.gt("/x"),{"old":1})
+        app._LIQ_CACHE.pop("/x",None)
+    def test_dex_liquidity_one_leg_down(self):
+        def fake_gt(path):
+            if path.endswith("/pools?page=1"):
+                return {"data":[{"attributes":{"name":"A / B","address":"p1",
+                    "reserve_in_usd":"12345","volume_usd":{"h24":"100"},
+                    "transactions":{"h24":{"buys":3,"sells":2}}},
+                    "relationships":{"dex":{"data":{"id":"uniswap"}}}}]}
+            raise RuntimeError("token leg down")
+        with patch.object(app,"gt",side_effect=fake_gt):
+            out=_real_dex_liquidity("0x"+"1"*40,"eth")
+        self.assertEqual(out["total_reserve_usd"],12345.0)
+        self.assertEqual(out["network"],"eth")
+    def test_logo_ico_same_origin_whitelisted(self):
+        with patch.object(app,"favicon_asset",return_value=b"ICO"):
+            data,ctype=app.logo_asset("coingecko-logo.ico")
+        self.assertEqual((data,ctype),(b"ICO","image/x-icon"))
+        self.assertEqual(app.logo_src("geckoterminal"),"/assets/geckoterminal-logo.ico")
+    def test_completeness_names_missing_legs(self):
+        with patch.object(app,"cg",side_effect=[COIN,[]]),\
+             patch.object(app,"solana_onchain",return_value=ONCHAIN):
+            x=app.analyze("bonk")
+        c=x["completeness"]
+        self.assertEqual(c["returned"]+len(c["missing"]),c["applicable"])
+        self.assertIn("Data completeness",x["memo"])
 
 if __name__=="__main__": unittest.main()

@@ -1,12 +1,18 @@
-# LongTail — Solana token due-diligence agent
+# LongTail — token due-diligence agent (Solana + EVM)
 
 Superteam Earn · Long Tail: AI Agents with CoinGecko Data.
 Built during the hackathon window (from 1 Dec 2026).
 
-Type a ticker (JUP), a Solana mint address, or a CoinGecko coin id. The agent pulls live CoinGecko market data, resolves the
-Solana mint from CoinGecko platforms, then reads that mint directly from
-Solana mainnet — supply, mint/freeze authority, holder concentration —
-and writes a short memo where every figure is traceable to its source.
+Type a ticker (JUP, PEPE), a contract address (Solana mint or EVM
+`0x…`), or a CoinGecko coin id. The agent pulls live CoinGecko market
+data, resolves the contract from CoinGecko platforms (Solana first,
+then Ethereum/BSC/Base/Polygon/Arbitrum and other mappable chains),
+reads Solana mints directly from mainnet — supply, mint/freeze
+authority, holder concentration — and checks every chain's DEX
+liquidity (GeckoTerminal) and holder/GT depth (CoinGecko MCP). It
+writes a short memo where every figure is traceable to its source,
+with a data-completeness line naming any best-effort leg that did
+not return (missing legs are named, never fabricated).
 Every verdict carries a transparent 0–100 conviction score with named
 grounded components (authority, holder concentration, DEX liquidity,
 GT Score, turnover, 30d trend; missing legs score 0 and say so — not
@@ -29,7 +35,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 59 tests
+python3 -m unittest -v # 67 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):
@@ -182,7 +188,10 @@ the guide's optional UTM. The guide
   the sample images): drop them in as `assets/coingecko-logo.svg`
   and `assets/geckoterminal-logo.svg` (or `.png`) and they are served
   and used automatically; until then the official site favicon brand
-  symbol is used, linked the same way.
+  symbol (unmodified) is fetched once server-side and served
+  same-origin at `/assets/coingecko-logo.ico` /
+  `/assets/geckoterminal-logo.ico`, linked the same way — hotlinking
+  it left the logo blank in headless/screenshot renders.
 - Every figure in the memo is a hyperlink to its source: price,
   market cap and volume to the CoinGecko coin page; supply and holder
   share to Solscan; DEX reserve to GeckoTerminal.
@@ -207,8 +216,14 @@ lists:
 
 - A "CLEAN CHECKS" verdict means no red flag from these checks. It is
   not a buy signal and not financial advice.
-- Holder concentration may be missing on a given run (public RPC
-  refusal) — the memo states that plainly.
+   - Holder concentration falls back to CoinGecko MCP top holders
+  when the Solana RPC refuses `getTokenLargestAccounts` (labelled in
+  the score); only if both miss is it stated missing.
+- Best-effort legs degrade, not blank: GeckoTerminal and MCP serve
+  stale cache on transient failure, DEX liquidity legs (token attrs /
+  pools) fail independently, comparables fall back to market leaders
+  when the category leg is empty, and every analysis reports
+  `completeness` (legs returned / applicable, missing named).
 - Market depth is best-effort per leg: if CoinGecko rate-limits
   `market_chart` or `tickers` for a token outside cache, that card
   says so honestly and the rest of the analysis still stands. A
@@ -224,8 +239,10 @@ lists:
 - MCP depth uses the keyless MCP server with shared rate limits, so
   it can occasionally be unavailable; the card and memo say so.
   Honeypot status is often "unknown" upstream and is shown as such.
-- Coins with no Solana mint in CoinGecko get a market memo only, and
-  the agent says no onchain check was possible.
+  - Non-Solana chains get GeckoTerminal liquidity + MCP holder/GT
+  depth; the authority leg is Solana-only and is replaced by an
+  MCP verified/honeypot security leg, labelled as such. Coins with
+  no mappable contract get a market memo only, stated plainly.
 
 ## What was built from 1 Dec 2026
 
