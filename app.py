@@ -8,7 +8,7 @@ Solana mainnet RPC (supply, mint/freeze authority, largest holders).
 Every figure in the memo is traceable to one of those two sources.
 No API key is committed; COINGECKO_API_KEY is optional (demo/analyst key).
 """
-import html, json, math, os, re, statistics, sys, threading, time, urllib.error, urllib.request, urllib.parse
+import base64, html, json, math, os, re, socket, ssl, statistics, struct, sys, threading, time, urllib.error, urllib.request, urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -653,6 +653,14 @@ def analyze(raw):
         seg.append((". ", None))
     elif mint:
         seg.append(("CoinGecko MCP depth was not returned this run. ", None))
+    stream_latest = None
+    with _WS_LOCK:
+        stream_latest = _WS["latest"].get(coin_id) or _WS["latest"].get(mint)
+    if stream_latest and stream_latest.get("price_usd") is not None:
+        seg.append(("CoinGecko WebSocket live tick: ", None))
+        seg.append((f"${fmt_price(stream_latest['price_usd'])}",
+                    "https://docs.coingecko.com/websocket"))
+        seg.append((f" via {stream_latest['channel']}. ", None))
     seg.append(("Flags: " + " ".join(f["text"] for f in flags), None))
     memo = "".join(t for t, _ in seg)
     memo_html = "".join(
@@ -666,12 +674,15 @@ def analyze(raw):
         "comparables_category": comparables_category,
         "liquidity": liquidity, "liquidity_error": liquidity_error,
         "depth": depth, "mcp": mcp, "mcp_error": mcp_error,
+        "stream": {"status": ws_status(), "latest": stream_latest},
         "flags": flags, "verdict": verdict, "memo": memo, "memo_html": memo_html,
         "sources": ["CoinGecko API /coins/{id}, /coins/markets, /coins/categories/list, "
                     "/search, /coins/solana/contract/{mint}, /coins/{id}/market_chart, /coins/{id}/tickers",
                     "GeckoTerminal API /networks/solana/tokens/{mint} + /pools (DEX liquidity)",
                     "CoinGecko MCP server (keyless Streamable HTTP) execute tool: "
                     "onchain token info + top holders + holders chart",
+                    "CoinGecko WebSocket CGSimplePrice + OnchainSimpleTokenPrice "
+                    "(paid plan Basic & above; status in stream field)",
                     "Solana mainnet RPC" if onchain else "Solana RPC not reached / no mint"],
         "attribution": "Data powered by CoinGecko",
     }
@@ -767,6 +778,7 @@ def agent_status():
                 "running": _AGENT["running"],
                 "latest": list(_AGENT["latest"]),
                 "alerts": list(_AGENT["alerts"]),
+                "stream": ws_status(),
                 "policy": "Scans on schedule without human input, decides "
                           "ESCALATE / WATCH_ONLY / NO_RED_FLAG from grounded "
                           "flags, alerts on verdict change. Never trades."}
@@ -789,6 +801,234 @@ def start_agent():
     if os.getenv("AGENT_WATCH", "1") == "0":
         return None
     t = threading.Thread(target=_agent_loop, daemon=True, name="longtail-agent")
+    t.start()
+    return t
+
+
+# --- CoinGecko WebSocket stream --------------------------------------------
+# Official docs (docs.coingecko.com/websocket): WebSocket is paid-plan
+# only (Basic & above, 0.1 credit/response, beta). Channels used here:
+# CGSimplePrice (C1, coin ids) + OnchainSimpleTokenPrice (G1,
+# solana:mint). The demo/keyless deployment therefore does NOT connect
+# and says so honestly; set COINGECKO_PLAN to a paid plan + a matching
+# COINGECKO_API_KEY and the same code streams live (~10s C1, ~1s G1).
+# Key goes in the x-cg-pro-api-key header, never in the URL/logs.
+# Stdlib-only RFC6455 client: handshake, masked client frames, server
+# ping -> pong, fragmentation reassembly, reconnect with backoff.
+WS_URL_HOST = "stream.coingecko.com"
+_WS = {"connected": False, "messages": 0, "latest": {}, "last_error": None,
+       "last_message_at": None, "started_at": None, "channels": []}
+_WS_LOCK = threading.Lock()
+
+def ws_eligible(plan=None, key=None):
+    plan = PLAN if plan is None else plan
+    key = KEY if key is None else key
+    return (plan or "").strip().lower() in PAID_PLANS and bool(key) \
+        and os.getenv("COINGECKO_WS", "1") != "0"
+
+def ws_status():
+    with _WS_LOCK:
+        latest = dict(_WS["latest"]); msgs = _WS["messages"]
+        connected = _WS["connected"]; err = _WS["last_error"]
+        last = _WS["last_message_at"]; started = _WS["started_at"]
+        channels = list(_WS["channels"])
+    eligible = ws_eligible()
+    return {"stream": "CoinGecko WebSocket (wss://stream.coingecko.com/v1)",
+            "channels": channels or ["CGSimplePrice (C1)",
+                                     "OnchainSimpleTokenPrice (G1)"],
+            "plan": PLAN, "eligible": eligible, "connected": connected,
+            "messages_received": msgs, "latest": latest,
+            "last_message_at": last, "started_at": started,
+            "last_error": err,
+            "requirement": "CoinGecko WebSocket needs a paid plan "
+                           "(Basic & above) per docs.coingecko.com/websocket; "
+                           "demo/keyless uses REST + MCP instead.",
+            "source": "docs.coingecko.com/websocket + /websocket/cgsimpleprice "
+                      "+ /websocket/onchainsimpletokenprice"}
+
+def ws_subscribe_messages(coin_ids, mints):
+    """Official subscribe flow: identifier is a JSON *string* nested in
+    the JSON message (an object silently fails), then a set_tokens
+    message per channel."""
+    msgs = []
+    if coin_ids:
+        ident = json.dumps({"channel": "CGSimplePrice"})
+        msgs.append({"command": "subscribe", "identifier": ident})
+        msgs.append({"command": "message", "identifier": ident,
+                     "data": json.dumps({"coin_id": list(coin_ids),
+                                         "vs_currencies": ["usd"],
+                                         "action": "set_tokens"})})
+    sol_mints = [m for m in (mints or []) if MINT_RE.match(m or "")]
+    if sol_mints:
+        ident = json.dumps({"channel": "OnchainSimpleTokenPrice"})
+        msgs.append({"command": "subscribe", "identifier": ident})
+        msgs.append({"command": "message", "identifier": ident,
+                     "data": json.dumps(
+                         {"network_id:token_addresses":
+                          [f"solana:{m}" for m in sol_mints],
+                          "action": "set_tokens"})})
+    return msgs
+
+def ws_parse_update(payload):
+    """Normalize abbreviated C1/G1 payloads; None for greetings/pings."""
+    if not isinstance(payload, dict):
+        return None
+    code = payload.get("c") or payload.get("ch")
+    if code == "C1" and payload.get("i"):
+        return {"channel": "CGSimplePrice", "coin_id": payload["i"],
+                "price_usd": _num(payload.get("p")),
+                "change_24h_pct": _num(payload.get("pp")),
+                "market_cap_usd": _num(payload.get("m")),
+                "volume_24h_usd": _num(payload.get("v")),
+                "updated_at": payload.get("t")}
+    if code == "G1" and payload.get("ta"):
+        return {"channel": "OnchainSimpleTokenPrice",
+                "network": payload.get("n"), "mint": payload["ta"],
+                "price_usd": _num(payload.get("p")),
+                "change_24h_pct": _num(payload.get("pp")),
+                "market_cap_usd": _num(payload.get("m")),
+                "volume_24h_usd": _num(payload.get("v")),
+                "top_pool_reserve_usd": _num(payload.get("r")),
+                "total_reserve_usd": _num(payload.get("tr")),
+                "top_pool": payload.get("pa"),
+                "updated_at": payload.get("t")}
+    return None
+
+def _ws_frame(payload, opcode=1):
+    """Masked client frame (RFC6455: clients MUST mask)."""
+    data = payload if isinstance(payload, bytes) else payload.encode()
+    mask = os.urandom(4)
+    head = bytearray([0x80 | opcode])
+    n = len(data)
+    if n < 126:
+        head.append(0x80 | n)
+    elif n < 65536:
+        head.append(0x80 | 126); head += struct.pack(">H", n)
+    else:
+        head.append(0x80 | 127); head += struct.pack(">Q", n)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return bytes(head) + mask + masked
+
+def _ws_read_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("CoinGecko WebSocket closed by server")
+        buf += chunk
+    return buf
+
+def _ws_read_frame(sock):
+    """One server frame -> (fin, opcode, payload). Server frames are
+    unmasked; a masked one is still decoded defensively."""
+    b0, b1 = _ws_read_exact(sock, 2)
+    fin, opcode = bool(b0 & 0x80), b0 & 0x0F
+    masked, n = bool(b1 & 0x80), b1 & 0x7F
+    if n == 126:
+        n = struct.unpack(">H", _ws_read_exact(sock, 2))[0]
+    elif n == 127:
+        n = struct.unpack(">Q", _ws_read_exact(sock, 8))[0]
+    mask = _ws_read_exact(sock, 4) if masked else None
+    data = _ws_read_exact(sock, n) if n else b""
+    if mask:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return fin, opcode, data
+
+def _ws_stream_once(coin_ids, mints):
+    ctx = ssl.create_default_context()
+    raw = socket.create_connection((WS_URL_HOST, 443), timeout=20)
+    sock = ctx.wrap_socket(raw, server_hostname=WS_URL_HOST)
+    try:
+        nonce = base64.b64encode(os.urandom(16)).decode()
+        handshake = (
+            f"GET /v1 HTTP/1.1\r\nHost: {WS_URL_HOST}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {nonce}\r\nSec-WebSocket-Version: 13\r\n"
+            f"x-cg-pro-api-key: {KEY}\r\n\r\n")
+        sock.sendall(handshake.encode())
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            resp += chunk
+            if len(resp) > 16384:
+                break
+        status = resp.split(b"\r\n", 1)[0].decode("latin1", "replace")
+        if " 101" not in status:
+            raise RuntimeError(f"CoinGecko WebSocket handshake refused: {status}")
+        with _WS_LOCK:
+            _WS["connected"] = True; _WS["last_error"] = None
+        for msg in ws_subscribe_messages(coin_ids, mints):
+            sock.sendall(_ws_frame(json.dumps(msg)))
+        frag = b""
+        while True:
+            fin, opcode, data = _ws_read_frame(sock)
+            if opcode == 9:  # server ping every 10s -> pong within 20s
+                sock.sendall(_ws_frame(data, opcode=10)); continue
+            if opcode == 8:
+                raise ConnectionError("CoinGecko WebSocket close frame")
+            if opcode in (1, 2, 0):
+                frag += data
+                if not fin:
+                    continue
+                text, frag = frag.decode("utf-8", "replace"), b""
+                try:
+                    payload = json.loads(text)
+                except ValueError:
+                    continue
+                update = ws_parse_update(payload)
+                if update:
+                    key = update.get("coin_id") or update.get("mint")
+                    with _WS_LOCK:
+                        _WS["latest"][key] = update
+                        _WS["messages"] += 1
+                        _WS["last_message_at"] = _now_iso()
+    finally:
+        with _WS_LOCK:
+            _WS["connected"] = False
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+def _ws_loop():
+    with _WS_LOCK:
+        _WS["started_at"] = _now_iso()
+    backoff = 30
+    while True:
+        coin_ids, mints = [], []
+        for query in WATCHLIST:
+            try:
+                detail = _resolve_coin(query)
+                coin_ids.append(detail["id"])
+                mint = (detail.get("platforms") or {}).get("solana")
+                if mint:
+                    mints.append(mint)
+            except Exception:
+                coin_ids.append(ALIASES.get(query.lower(), query.lower()))
+        with _WS_LOCK:
+            _WS["channels"] = (["CGSimplePrice (C1)"] if coin_ids else []) + \
+                              (["OnchainSimpleTokenPrice (G1)"] if mints else [])
+        try:
+            _ws_stream_once(sorted(set(coin_ids)), sorted(set(mints)))
+            backoff = 30
+        except Exception as e:  # honest status, slow reconnect, no hammer
+            with _WS_LOCK:
+                _WS["last_error"] = str(e)[:300]
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 300)
+
+def start_stream():
+    """Start the CoinGecko WebSocket thread only on a paid plan.
+    Demo/keyless: record why not, connect nothing, claim nothing."""
+    if not ws_eligible():
+        with _WS_LOCK:
+            _WS["last_error"] = ("Not connected: CoinGecko WebSocket needs "
+                                 "a paid plan (Basic & above); current plan "
+                                 f"is {PLAN}. REST + MCP remain live.")
+        return None
+    t = threading.Thread(target=_ws_loop, daemon=True, name="longtail-ws")
     t.start()
     return t
 
@@ -889,6 +1129,7 @@ authority, supply, holder concentration. Every number traceable to its source.</
 <button data-c="PYTH">PYTH</button><button data-c="WIF">WIF</button>
 <button data-c="SOL">SOL</button></div>
 <div id="out"></div>
+<section class="card" id="streamcard"><h2>CoinGecko WebSocket stream</h2><p class="note" id="streamnote">Loading stream status…</p><div id="streamout"></div></section>
 <section class="card" id="agentcard"><h2>Autonomous watch agent</h2><p class="note" id="agentnote">Loading agent status…</p><div id="agentout"></div></section>
 <footer><span class="attr">Data powered by
 <a href="https://www.coingecko.com/en/api?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img src="https://www.coingecko.com/favicon.ico" alt="CoinGecko logo" width="22" height="22"> <span class="wm">CoinGecko</span></a>
@@ -1023,6 +1264,16 @@ async function agent(){try{const r=await fetch('/api/agent');const a=await r.jso
   :'<p class="note">First autonomous scan is running…</p>';
  }catch(e){document.getElementById('agentnote').textContent='Agent status unavailable: '+e.message}}
 agent();setInterval(agent,60000);
+async function stream(){try{const r=await fetch('/api/stream');const a=await r.json();
+ document.getElementById('streamnote').textContent=a.connected?
+  `Connected · ${a.channels.join(' + ')} · messages: ${a.messages_received} · last: ${a.last_message_at||'—'}`:
+  `${a.last_error||a.requirement} Channels ready: ${a.channels.join(' + ')}.`;
+ const rows=Object.values(a.latest||{});
+ document.getElementById('streamout').innerHTML=rows.length?
+  `<div class="tblwrap"><table><tr><th>Channel</th><th>Token</th><th>Live price</th><th>24h</th></tr>
+   ${rows.map(e=>`<tr><td>${esc(e.channel)}</td><td>${esc(e.coin_id||e.mint||'')}</td><td>${fmt(e.price_usd,6)}</td><td>${e.change_24h_pct==null?'—':e.change_24h_pct.toFixed(2)+'%'}</td></tr>`).join('')}</table></div>`:'';
+ }catch(e){document.getElementById('streamnote').textContent='Stream status unavailable: '+e.message}}
+stream();setInterval(stream,30000);
 </script></body></html>"""
 
 class H(BaseHTTPRequestHandler):
@@ -1037,6 +1288,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/healthz":
             return self._send(200, json.dumps({"ok": True}), "application/json")
+        if self.path == "/api/stream":
+            return self._send(200, json.dumps(ws_status()), "application/json")
         if self.path == "/api/agent":
             return self._send(200, json.dumps(agent_status()), "application/json")
         if self.path.startswith("/api/"):
@@ -1054,7 +1307,7 @@ if __name__ == "__main__":
         print(f"LongTail autonomous agent: {WATCHLIST} every {WATCH_INTERVAL}s")
         _agent_loop()
     else:
-        start_agent()
+        start_agent(); start_stream()
         port = int(os.getenv("PORT", "8000"))
         print(f"LongTail agent on :{port} (autonomous watch: {WATCHLIST})")
         ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()

@@ -25,7 +25,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 33 tests
+python3 -m unittest -v # 38 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):
@@ -35,7 +35,8 @@ docker build -t longtail . && docker run -p 8000:8000 longtail
 ```
 
 API: `GET /api/bonk`, `GET /api/jupiter-exchange-solana`, `GET /api/agent`
-(autonomous watch agent status), `GET /healthz`.
+(autonomous watch agent status), `GET /api/stream` (CoinGecko WebSocket
+status), `GET /healthz`.
 
 ## Autonomous watch agent
 
@@ -109,6 +110,21 @@ CoinGecko data is the core of the product:
   coding agent on this repo: `npx skills add coingecko/skills -g -y`.
   `.mcp.json` in this repo wires MCP-compatible coding agents to the
   CoinGecko MCP server and the CoinGecko Docs MCP.
+- **CoinGecko WebSocket** (`wss://stream.coingecko.com/v1`,
+  docs.coingecko.com/websocket): a stdlib-only RFC6455 client for the
+  `CGSimplePrice` (C1, coin ids, ~10s) and `OnchainSimpleTokenPrice`
+  (G1, `solana:{mint}`, ~1s, top-pool + total reserve) channels —
+  official subscribe flow (`identifier` as a nested JSON string, then
+  `set_tokens`), key in the `x-cg-pro-api-key` header (never the URL),
+  server ping → pong, reconnect with capped exponential backoff, and
+  live ticks surfaced in the memo, the stream panel and
+  `GET /api/stream`. Per CoinGecko docs WebSocket is **paid-plan only
+  (Basic & above, 0.1 credit/response, beta)**, so on the demo/keyless
+  deployment the agent does not connect and states that plainly in
+  `/api/stream` instead of claiming a stream; set
+  `COINGECKO_PLAN=basic` (or analyst/lite/pro) with a matching paid
+  `COINGECKO_API_KEY` and the same code streams the watchlist live.
+  `COINGECKO_WS=0` disables it.
 - GeckoTerminal (CoinGecko's onchain DEX data):
   `GET /networks/solana/tokens/{mint}` for total pool reserve and
   `GET /networks/solana/tokens/{mint}/pools` for the deepest DEX pools
@@ -154,6 +170,9 @@ lists:
 - Market depth is best-effort per leg: if CoinGecko rate-limits
   `market_chart` or `tickers` for a token outside cache, that card
   says so honestly and the rest of the analysis still stands.
+- WebSocket streaming needs a paid CoinGecko plan (Basic & above);
+  the demo deployment shows the honest not-connected status and runs
+  on REST + MCP. No stream is claimed without a live connection.
 - MCP depth uses the keyless MCP server with shared rate limits, so
   it can occasionally be unavailable; the card and memo say so.
   Honeypot status is often "unknown" upstream and is shown as such.

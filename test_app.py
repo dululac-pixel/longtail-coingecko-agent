@@ -329,3 +329,55 @@ class CoinGeckoMCPDepth(unittest.TestCase):
             x = app.analyze("bonk")
         self.assertIsNone(x["mcp"]); self.assertIn("mcp down", x["mcp_error"])
         self.assertIn("MCP depth was not returned", x["memo"])
+
+
+class CoinGeckoWebSocket(unittest.TestCase):
+    def test_demo_plan_never_connects(self):
+        self.assertFalse(app.ws_eligible("demo", "somekey"))
+        self.assertFalse(app.ws_eligible("analyst", ""))
+        self.assertTrue(app.ws_eligible("basic", "somekey"))
+        self.assertTrue(app.ws_eligible("analyst", "somekey"))
+        st = app.ws_status()
+        self.assertIn("paid plan", st["requirement"])
+        self.assertFalse(st["connected"])
+    def test_subscribe_identifier_is_json_string(self):
+        import json as j
+        mint = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+        msgs = app.ws_subscribe_messages(["bonk"], [mint, "bad mint!"])
+        self.assertEqual(len(msgs), 4)
+        for m in msgs:
+            self.assertIsInstance(m["identifier"], str)  # object silently fails upstream
+        self.assertEqual(j.loads(msgs[0]["identifier"]), {"channel": "CGSimplePrice"})
+        data = j.loads(msgs[1]["data"])
+        self.assertEqual(data["action"], "set_tokens"); self.assertEqual(data["coin_id"], ["bonk"])
+        data = j.loads(msgs[3]["data"])
+        self.assertEqual(data["network_id:token_addresses"], [f"solana:{mint}"])
+    def test_parse_c1_and_g1_and_ignore_ping(self):
+        c1 = app.ws_parse_update({"c": "C1", "i": "bonk", "p": 0.0000019, "pp": 0.35, "m": 1, "v": 2, "t": 3})
+        self.assertEqual(c1["channel"], "CGSimplePrice"); self.assertEqual(c1["coin_id"], "bonk")
+        g1 = app.ws_parse_update({"c": "G1", "n": "solana", "ta": "MintX", "p": 1.5, "pp": -2,
+                                  "r": 10, "tr": 20, "pa": "pool1", "t": 4})
+        self.assertEqual(g1["total_reserve_usd"], 20.0); self.assertEqual(g1["top_pool"], "pool1")
+        self.assertIsNone(app.ws_parse_update({"type": "ping"}))
+        self.assertIsNone(app.ws_parse_update({"type": "welcome"}))
+    def test_client_frame_masked_roundtrip(self):
+        import io
+        frame = app._ws_frame('{"command":"subscribe"}')
+        self.assertTrue(frame[1] & 0x80)  # client frames MUST be masked
+        class Sock:
+            def __init__(s, data): s.buf = io.BytesIO(data)
+            def recv(s, n): return s.buf.read(n)
+        fin, opcode, data = app._ws_read_frame(Sock(frame))
+        self.assertTrue(fin); self.assertEqual(opcode, 1)
+        self.assertEqual(data, b'{"command":"subscribe"}')
+        # server ping frame (unmasked) decodes for pong handling
+        fin, opcode, data = app._ws_read_frame(Sock(bytes([0x89, 0x02]) + b"hi"))
+        self.assertEqual(opcode, 9); self.assertEqual(data, b"hi")
+    def test_stream_in_analyze_agent_and_page(self):
+        with patch.object(app, "cg", side_effect=[COIN, []]), patch.object(app, "solana_onchain", return_value=ONCHAIN):
+            x = app.analyze("bonk")
+        self.assertIn("stream", x); self.assertFalse(x["stream"]["status"]["connected"])
+        self.assertTrue(any("WebSocket" in src for src in x["sources"]))
+        self.assertIn("stream", app.agent_status())
+        self.assertIn("CoinGecko WebSocket stream", app.PAGE)
+        self.assertIn("/api/stream", app.PAGE)
