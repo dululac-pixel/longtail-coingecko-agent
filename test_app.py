@@ -551,6 +551,13 @@ class BrandLogoAssets(unittest.TestCase):
         self.assertIsNone(app.logo_asset("../../etc/passwd"))
         self.assertIsNone(app.logo_asset("coingecko-logo.gif"))
         self.assertEqual(app.logo_asset("coingecko-logo.svg")[1],"image/svg+xml")  # Brand Kit SVG installed
+    def test_dockerfile_copies_assets(self):
+        # Whitelisted SVG logos live in assets/; the image must COPY
+        # them or the deployed whitelist serves only the ico fallback.
+        import os
+        here = os.path.dirname(os.path.abspath(__file__))
+        dockerfile = open(os.path.join(here, "Dockerfile")).read()
+        self.assertIn("COPY assets ./assets", dockerfile)
     def test_brand_kit_file_served_when_present(self):
         import tempfile, os
         tmp = tempfile.mkdtemp()
