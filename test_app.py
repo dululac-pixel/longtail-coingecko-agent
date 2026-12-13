@@ -660,4 +660,16 @@ class UsefulnessBestEffort(unittest.TestCase):
         self.assertEqual(c["returned"]+len(c["missing"]),c["applicable"])
         self.assertIn("Data completeness",x["memo"])
 
+    def test_safety_unknown_honeypot_crosschecked(self):
+        liq=dict(LIQ,dex_txns_24h={"buys":100,"sells":80})
+        out=app.safety_crosschecks({},ONCHAIN,liq,
+            {"tickers":{"median_spread_pct":0.5}},dict(MCP,is_honeypot=None))
+        self.assertIn("honeypot flag (CoinGecko MCP)",out["unknown"])
+        self.assertGreaterEqual(out["passed"],3)
+        self.assertEqual(out["failed"],[])
+    def test_safety_zero_sells_fails(self):
+        liq=dict(LIQ,dex_txns_24h={"buys":100,"sells":0})
+        out=app.safety_crosschecks({},ONCHAIN,liq,{},dict(MCP,is_honeypot=None))
+        self.assertTrue(out["failed"])
+
 if __name__=="__main__": unittest.main()

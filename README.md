@@ -35,7 +35,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 67 tests
+python3 -m unittest -v # 69 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):
@@ -247,5 +247,5 @@ lists:
 ## What was built from 1 Dec 2026
 
 The whole project: CoinGecko integration, Solana RPC onchain checks,
-risk-flag engine, grounded memo generation, CoinGecko-style web UI (live price, 7d sparkline, market stats), tests,
+risk-flag engine with independent safety cross-checks (unknown honeypot decided by DEX sells/spread/reserve/authorities, never assumed safe) + explicit verdict_reasons, grounded memo generation, CoinGecko-style web UI (live price, 7d sparkline, market stats), tests,
 Dockerfile, screenshots, and demo video.

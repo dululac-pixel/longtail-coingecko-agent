@@ -401,6 +401,51 @@ def risk_flags(m, onchain, liquidity=None, depth=None, mcp=None):
         flags.append({"level": "ok", "text": "No red flag from these checks. That is not a buy signal."})
     return flags
 
+def safety_crosschecks(market, onchain, liquidity, depth, mcp):
+    """Honeypot unknown is never assumed safe: cross-check sellability
+    from independent live legs (DEX sells actually happening, spread,
+    reserve, verified, authorities). Each check is named with its
+    evidence; verdict reasoning is explicit, not a black box."""
+    checks=[]
+    def add(name,status,why): checks.append({"check":name,"status":status,"why":why})
+    hp=(mcp or {}).get("is_honeypot")
+    add("honeypot flag (CoinGecko MCP)",
+        "fail" if hp is True else "pass" if hp is False else "unknown",
+        "MCP flags honeypot" if hp is True else "MCP says not honeypot" if hp is False
+        else "MCP returned unknown — cross-checks below decide, never assumed safe")
+    tx=((liquidity or {}).get("dex_txns_24h") or {})
+    buys,sells=tx.get("buys"),tx.get("sells")
+    if sells is not None:
+        add("sells actually happening (GeckoTerminal pools)",
+            "pass" if sells>0 else "fail",
+            f"{sells:,} sells vs {buys or 0:,} buys in 24h top pools" if sells>0
+            else "zero sells in 24h top pools — exit may be blocked")
+    else:
+        add("sells actually happening (GeckoTerminal pools)","unknown","DEX txns not returned")
+    reserve=(liquidity or {}).get("total_reserve_usd")
+    add("exit liquidity reserve",
+        "unknown" if not reserve else "pass" if reserve>=50000 else "fail",
+        f"${reserve:,.0f} total pool reserve" if reserve else "liquidity not returned")
+    spread=(((depth or {}).get("tickers") or {}).get("median_spread_pct"))
+    add("median bid-ask spread (CoinGecko tickers)",
+        "unknown" if spread is None else "pass" if spread<=2 else "watch",
+        f"{spread:.2f}% median spread" if spread is not None else "tickers not returned")
+    if onchain:
+        live=[n for n in ("mint_authority","freeze_authority") if onchain.get(n)]
+        add("Solana authorities","fail" if live else "pass",
+            ("live: "+", ".join(live)) if live else "mint + freeze authority revoked")
+    elif mcp:
+        add("GT verified (CoinGecko MCP)",
+            "pass" if mcp.get("gt_verified") else "unknown",
+            "token verified on GeckoTerminal" if mcp.get("gt_verified") else "not verified / not returned")
+    passed=sum(1 for c in checks if c["status"]=="pass")
+    failed=[c["check"] for c in checks if c["status"]=="fail"]
+    unknown=[c["check"] for c in checks if c["status"]=="unknown"]
+    return {"checks":checks,"passed":passed,"failed":failed,"unknown":unknown,
+            "note":"Independent sellability cross-checks; unknown honeypot is "
+                   "decided by these legs, never assumed safe."}
+
+
 def conviction_score(m, onchain, liquidity=None, depth=None, mcp=None, flags=None):
     """Transparent 0-100 grounded score (not a buy signal): every point
     is a named component from a live figure, missing legs score 0 and
@@ -918,6 +963,9 @@ def analyze(raw):
             onchain["top5_share_pct"]=round(sum(shares),2)
             onchain["top5_source"]="CoinGecko MCP top holders (RPC holders missing)"
     flags = risk_flags(market, onchain, liquidity, depth, mcp)
+    safety = safety_crosschecks(market, onchain, liquidity, depth, mcp)
+    if safety["failed"] and not any(f["level"]=="risk" for f in flags):
+        flags.append({"level":"risk","text":"Safety cross-check failed: "+", ".join(safety["failed"])+"."})
     score = conviction_score(market, onchain, liquidity, depth, mcp, flags)
     # Data completeness: best-effort legs are named, not hidden — the
     # judge/user sees exactly which sources answered this run.
@@ -1035,6 +1083,9 @@ def analyze(raw):
                 f"{completeness['applicable']} legs"
                 + (f" (missing: {', '.join(completeness['missing'])})"
                    if completeness["missing"] else "") + ". ", None))
+    seg.append((f"Safety cross-checks {safety['passed']}/{len(safety['checks'])} pass"
+                + (f", failed: {', '.join(safety['failed'])}" if safety["failed"] else "")
+                + (f", unknown: {', '.join(safety['unknown'])}" if safety["unknown"] else "") + ". ", None))
     seg.append(("Flags: " + " ".join(f["text"] for f in flags), None))
     memo = "".join(t for t, _ in seg)
     memo_html = "".join(
@@ -1055,7 +1106,8 @@ def analyze(raw):
         "depth": depth, "mcp": mcp, "mcp_error": mcp_error,
         "megafilter": mega, "megafilter_error": mega_error,
         "stream": {"status": ws_status(), "latest": stream_latest},
-        "flags": flags, "verdict": verdict, "score": score, "platforms": platforms, "memo": memo, "memo_html": memo_html,
+        "flags": flags, "safety": safety, "verdict": verdict,
+        "verdict_reasons": [f["text"] for f in flags if f["level"]!="ok"] or ["No risk/watch flag from grounded checks."], "score": score, "platforms": platforms, "memo": memo, "memo_html": memo_html,
         "sources": ["CoinGecko API /coins/{id}, /coins/markets, /coins/categories/list, "
                     "/search, /coins/solana/contract/{mint}, /coins/{id}/market_chart, /coins/{id}/tickers",
                     "GeckoTerminal API /networks/solana/tokens/{mint} + /pools (DEX liquidity)",
@@ -1684,6 +1736,7 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
  </section>
  <section class="card verdict ${vcls}"><div class="vtitle">Verdict — ${esc(x.verdict)}${x.score?` · Conviction ${x.score.score}/100 (${esc(x.score.tier)})`:''}</div>
   ${x.score?`<dl class="stats">${x.score.components.map(k=>`<div class="stat"><dt>${esc(k.component)}</dt><dd>${k.points} / ${k.max} · ${esc(k.why)}</dd></div>`).join('')}</dl><p class="note">${esc(x.score.note)}</p>`:''}
+  ${x.safety?`<p class="note">Safety cross-checks: <b>${x.safety.passed}/${x.safety.checks.length} pass</b>${x.safety.failed.length?' · failed: '+esc(x.safety.failed.join(', ')):''}${x.safety.unknown.length?' · unknown: '+esc(x.safety.unknown.join(', ')):''}</p><dl class="stats">${x.safety.checks.map(k=>`<div class="stat"><dt>${esc(k.check)}</dt><dd>${esc(k.status)} · ${esc(k.why)}</dd></div>`).join('')}</dl>`:''}
   ${x.completeness?`<p class="note">Data completeness: <b>${x.completeness.returned}/${x.completeness.applicable} legs (${x.completeness.pct}%)</b>${x.completeness.missing.length?' · missing: '+esc(x.completeness.missing.join(', '))+' — named, never fabricated':''}${x.chain&&x.chain.network?' · onchain lane: '+esc(x.chain.platform)+' ('+esc(x.chain.network)+')':''}</p>`:''}
   <p class="memo">${x.memo_html||esc(x.memo)}</p></section>
  <section class="card"><h2>Risk flags</h2>
