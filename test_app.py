@@ -208,3 +208,61 @@ class AutonomousAgent(unittest.TestCase):
         self.assertIn("Never trades",st["policy"])
         self.assertIn("Autonomous watch agent",app.PAGE)
         self.assertIn("/api/agent",app.PAGE)
+
+
+class CoinGeckoDepth(unittest.TestCase):
+    def _fake_cg(self, path, ttl=None):
+        if "market_chart" in path:
+            return {"prices": [[i, 100.0 * (1.01 ** i)] for i in range(61)]}
+        if "/tickers" in path:
+            return {"tickers": [
+                {"market": {"name": "Binance"}, "base": "BONK", "target": "USDT",
+                 "converted_volume": {"usd": 900.0}, "trust_score": "green",
+                 "bid_ask_spread_percentage": 0.1, "trade_url": "https://example.com"},
+                {"market": {"name": "Orca"}, "base": "BONK", "target": "SOL",
+                 "converted_volume": {"usd": 100.0}, "trust_score": "yellow",
+                 "bid_ask_spread_percentage": 0.5, "is_stale": True}]}
+        return {}
+    def test_chart_depth_math(self):
+        with patch.object(app, "cg", side_effect=self._fake_cg):
+            x = app._chart_depth("bonk")
+        self.assertGreater(x["return_30d_pct"], 0)
+        self.assertEqual(x["drawdown_from_30d_high_pct"], 0.0)
+        self.assertIsNotNone(x["daily_volatility_pct"])
+    def test_ticker_depth_concentration_and_spread(self):
+        with patch.object(app, "cg", side_effect=self._fake_cg):
+            x = app._ticker_depth("bonk")
+        self.assertEqual(x["markets_seen"], 2)
+        self.assertEqual(x["top_market_share_pct"], 90.0)
+        self.assertEqual(x["green_trust_markets"], 1)
+        self.assertEqual(x["stale_or_anomaly_markets"], 1)
+        self.assertEqual(x["top_markets"][0]["market"], "Binance")
+    def test_depth_leg_failure_is_honest_not_fatal(self):
+        def boom(path, ttl=None): raise RuntimeError("rate-limiting")
+        with patch.object(app, "cg", side_effect=boom):
+            x = app.market_depth("bonk")
+        self.assertIsNone(x["chart_30d"]); self.assertIsNone(x["tickers"])
+        self.assertIn("rate-limiting", x["errors"]["chart_30d"])
+    def test_depth_flags_and_page_card(self):
+        depth = {"chart_30d": {"daily_volatility_pct": 12.0,
+                               "drawdown_from_30d_high_pct": -80.0},
+                 "tickers": {"top_market_share_pct": 90.0, "median_spread_pct": 3.0}}
+        flags = app.risk_flags({"market_cap": 800_000_000, "volume_24h": 40_000_000,
+            "fully_diluted_valuation": 900_000_000, "change_24h": 1.0}, ONCHAIN, LIQ, depth)
+        texts = " ".join(f["text"] for f in flags)
+        self.assertIn("volatility", texts); self.assertIn("concentrated", texts)
+        self.assertIn("CoinGecko market depth", app.PAGE)
+        self.assertIn("market_chart", app.PAGE)
+    def test_dex_txns_extracted(self):
+        def fake_gt(path):
+            if path.endswith("/pools?page=1"):
+                return {"data": [{"attributes": {"name": "Bonk / SOL", "address": "p1",
+                    "reserve_in_usd": "9", "volume_usd": {"h24": "1"},
+                    "transactions": {"h24": {"buys": 7, "sells": 3, "buyers": 6, "sellers": 2}}},
+                    "relationships": {"dex": {"data": {"id": "orca"}}}}]}
+            return {"data": {"attributes": {"total_reserve_in_usd": "10",
+                "volume_usd": {"h24": "1"}}}}
+        with patch.object(app, "gt", side_effect=fake_gt):
+            x = _real_dex_liquidity("MintX")
+        self.assertEqual(x["dex_txns_24h"]["buys"], 7)
+        self.assertEqual(x["dex_txns_24h"]["sells"], 3)

@@ -8,7 +8,7 @@ Solana mainnet RPC (supply, mint/freeze authority, largest holders).
 Every figure in the memo is traceable to one of those two sources.
 No API key is committed; COINGECKO_API_KEY is optional (demo/analyst key).
 """
-import html, json, os, re, sys, threading, time, urllib.error, urllib.request, urllib.parse
+import html, json, math, os, re, statistics, sys, threading, time, urllib.error, urllib.request, urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -62,14 +62,15 @@ _CACHE_TTL = float(os.getenv("CG_CACHE_TTL", "600"))
 _CG_LOCK = threading.Lock()
 _last_cg_call = [0.0]
 
-def cg(path):
+def cg(path, ttl=None):
+    ttl = _CACHE_TTL if ttl is None else ttl
     now = time.time()
     hit = _CACHE.get(path)
-    if hit and now - hit[0] < _CACHE_TTL:
+    if hit and now - hit[0] < ttl:
         return hit[1]
     with _CG_LOCK:  # single-flight: concurrent visitors share one call
         hit = _CACHE.get(path)
-        if hit and time.time() - hit[0] < _CACHE_TTL:
+        if hit and time.time() - hit[0] < ttl:
             return hit[1]
         h = {"User-Agent": "LongTailAgent/1.0", "Accept": "application/json"}
         if KEY:
@@ -132,8 +133,18 @@ def dex_liquidity(mint):
                      "volume_24h_usd": float((a.get("volume_usd") or {}).get("h24") or 0),
                      "url": f"https://www.geckoterminal.com/solana/pools/{addr}" if addr else ""})
     rows.sort(key=lambda r: r["reserve_usd"], reverse=True)
+    # Token attrs carry no transactions; pool attrs do. Aggregate the
+    # first pools page honestly (labelled top-pools in the UI).
+    txs = [((pool.get("attributes") or {}).get("transactions") or {}).get("h24") or {}
+           for pool in pools]
+    def _sum(k):
+        vals = [t[k] for t in txs if t.get(k) is not None]
+        return sum(vals) if vals else None
     return {"total_reserve_usd": float(tok.get("total_reserve_in_usd") or 0),
             "dex_volume_24h_usd": float((tok.get("volume_usd") or {}).get("h24") or 0),
+            "dex_txns_24h": {"buys": _sum("buys"), "sells": _sum("sells"),
+                             "buyers": _sum("buyers"), "sellers": _sum("sellers")},
+            "dex_price_change_24h": None,
             "top_pools": rows[:3], "pools_seen": len(rows),
             "url": f"https://www.geckoterminal.com/solana/tokens/{mint}",
             "source": "GeckoTerminal API /networks/solana/tokens/{mint} + /pools"}
@@ -216,7 +227,7 @@ def _solana_onchain_live(mint):
         "explorer": f"https://solscan.io/token/{mint}",
     }
 
-def risk_flags(m, onchain, liquidity=None):
+def risk_flags(m, onchain, liquidity=None, depth=None):
     flags = []
     mcap, vol = m.get("market_cap") or 0, m.get("volume_24h") or 0
     fdv = m.get("fully_diluted_valuation") or 0
@@ -240,6 +251,17 @@ def risk_flags(m, onchain, liquidity=None):
             flags.append({"level": "risk", "text": f"DEX liquidity is only ${reserve:,.0f} total reserve — exits can move price hard."})
         elif mcap and reserve and reserve / mcap < 0.01:
             flags.append({"level": "watch", "text": f"Thin DEX liquidity: ${reserve:,.0f} total pool reserve is {100*reserve/mcap:.2f}% of market cap."})
+    if depth:
+        chart = depth.get("chart_30d") or {}
+        if chart.get("daily_volatility_pct") is not None and chart["daily_volatility_pct"] > 8:
+            flags.append({"level": "watch", "text": f"High 30d volatility: daily moves average {chart['daily_volatility_pct']:.1f}% (CoinGecko market_chart)."})
+        if chart.get("drawdown_from_30d_high_pct") is not None and chart["drawdown_from_30d_high_pct"] < -50:
+            flags.append({"level": "watch", "text": f"Price is {abs(chart['drawdown_from_30d_high_pct']):.0f}% below its 30d high (CoinGecko market_chart)."})
+        tick = depth.get("tickers") or {}
+        if tick.get("top_market_share_pct") is not None and tick["top_market_share_pct"] > 70:
+            flags.append({"level": "watch", "text": f"Exchange volume is concentrated: top market is {tick['top_market_share_pct']:.0f}% of reported ticker volume (CoinGecko tickers)."})
+        if tick.get("median_spread_pct") is not None and tick["median_spread_pct"] > 2:
+            flags.append({"level": "watch", "text": f"Wide median bid-ask spread {tick['median_spread_pct']:.2f}% across top markets (CoinGecko tickers)."})
     if not flags:
         flags.append({"level": "ok", "text": "No red flag from these checks. That is not a buy signal."})
     return flags
@@ -316,6 +338,70 @@ def _comparables(coin_id, cats):
             return peers, name
     return [], ""
 
+def _chart_depth(coin_id):
+    """30d history depth from CoinGecko market_chart: return, range,
+    drawdown from the 30d high, and daily volatility. Cached 30 min
+    (ttl) so the autonomous scan does not add burst load."""
+    data = cg(f"/coins/{coin_id}/market_chart?vs_currency=usd&days=30", ttl=1800)
+    prices = [float(v) for _, v in (data.get("prices") or []) if v]
+    if len(prices) < 3:
+        raise RuntimeError("CoinGecko market_chart returned too few points")
+    step = max(1, len(prices) // 30)  # ~daily samples whatever granularity
+    daily = prices[::step]
+    if daily[-1] != prices[-1]:
+        daily.append(prices[-1])
+    rets = [math.log(b / a) for a, b in zip(daily, daily[1:]) if a > 0 and b > 0]
+    hi, lo, last = max(prices), min(prices), prices[-1]
+    return {"points": len(prices),
+            "return_30d_pct": round(100 * (last / prices[0] - 1), 2),
+            "high_30d_usd": hi, "low_30d_usd": lo,
+            "drawdown_from_30d_high_pct": round(100 * (last / hi - 1), 2),
+            "daily_volatility_pct": round(100 * statistics.pstdev(rets), 2) if len(rets) > 1 else None,
+            "source": "CoinGecko API /coins/{id}/market_chart?days=30"}
+
+def _ticker_depth(coin_id):
+    """Exchange depth from CoinGecko tickers (CEX + DEX): deepest
+    markets by reported volume, trust score, bid-ask spread, and how
+    concentrated reported volume is in the top market. Cached 30 min."""
+    data = cg(f"/coins/{coin_id}/tickers?depth=false", ttl=1800)
+    rows = []
+    for t in data.get("tickers") or []:
+        vol = float((t.get("converted_volume") or {}).get("usd") or 0)
+        if vol <= 0:
+            continue
+        rows.append({"market": (t.get("market") or {}).get("name", ""),
+                     "pair": f"{t.get('base','')}/{t.get('target','')}",
+                     "volume_24h_usd": vol,
+                     "trust_score": t.get("trust_score"),
+                     "spread_pct": t.get("bid_ask_spread_percentage"),
+                     "is_stale": bool(t.get("is_stale")), "is_anomaly": bool(t.get("is_anomaly")),
+                     "trade_url": t.get("trade_url") or ""})
+    if not rows:
+        raise RuntimeError("CoinGecko tickers returned no volume markets")
+    rows.sort(key=lambda r: r["volume_24h_usd"], reverse=True)
+    total = sum(r["volume_24h_usd"] for r in rows)
+    spreads = [float(r["spread_pct"]) for r in rows[:10] if r["spread_pct"] is not None]
+    return {"markets_seen": len(rows), "reported_volume_24h_usd": total,
+            "top_market_share_pct": round(100 * rows[0]["volume_24h_usd"] / total, 2),
+            "top3_share_pct": round(100 * sum(r["volume_24h_usd"] for r in rows[:3]) / total, 2),
+            "median_spread_pct": round(statistics.median(spreads), 4) if spreads else None,
+            "green_trust_markets": sum(1 for r in rows if r["trust_score"] == "green"),
+            "stale_or_anomaly_markets": sum(1 for r in rows if r["is_stale"] or r["is_anomaly"]),
+            "top_markets": rows[:5],
+            "source": "CoinGecko API /coins/{id}/tickers"}
+
+def market_depth(coin_id):
+    """Best-effort CoinGecko depth: each leg fails honestly on its own
+    (429 on tickers never kills the chart leg or the whole analysis)."""
+    out, errors = {}, {}
+    for key, fn in (("chart_30d", _chart_depth), ("tickers", _ticker_depth)):
+        try:
+            out[key] = fn(coin_id)
+        except Exception as e:
+            out[key] = None; errors[key] = str(e)
+    out["errors"] = errors
+    return out
+
 def analyze(raw):
     d = _resolve_coin(raw)
     coin_id = d["id"]
@@ -331,6 +417,14 @@ def analyze(raw):
         "circulating_supply": md.get("circulating_supply"),
         "total_supply": md.get("total_supply"),
         "sparkline_7d": (md.get("sparkline_7d") or {}).get("price", [])[::12],
+        "change_14d": md.get("price_change_percentage_14d"),
+        "change_30d": md.get("price_change_percentage_30d"),
+        "ath_change_pct": (md.get("ath_change_percentage") or {}).get("usd"),
+        "high_24h_usd": (md.get("high_24h") or {}).get("usd"),
+        "low_24h_usd": (md.get("low_24h") or {}).get("usd"),
+        "market_cap_change_24h_pct": md.get("market_cap_change_percentage_24h"),
+        "sentiment_up_pct": d.get("sentiment_votes_up_percentage"),
+        "watchlist_users": d.get("watchlist_portfolio_users"),
     }
     mint = (d.get("platforms") or {}).get("solana") or ""
     onchain, onchain_error = None, None
@@ -347,7 +441,8 @@ def analyze(raw):
             liquidity = dex_liquidity(mint)
         except Exception as e:  # honest partial result, never fabricated
             liquidity_error = str(e)
-    flags = risk_flags(market, onchain, liquidity)
+    depth = market_depth(coin_id)
+    flags = risk_flags(market, onchain, liquidity, depth)
     verdict = ("CAUTION" if any(f["level"] == "risk" for f in flags)
                else "WATCH" if any(f["level"] == "watch" for f in flags) else "CLEAN CHECKS")
     cg_url = f"https://www.coingecko.com/en/coins/{coin_id}"
@@ -385,6 +480,22 @@ def analyze(raw):
         seg.append((". ", None))
     elif mint:
         seg.append(("DEX pool liquidity was not returned by GeckoTerminal this run. ", None))
+    chart = depth.get("chart_30d") or {}
+    if chart:
+        seg.append(("30d CoinGecko history: ", None))
+        seg.append((f"{chart['return_30d_pct']:+.1f}% return", cg_url))
+        seg.append((f", {chart['drawdown_from_30d_high_pct']:.1f}% from the 30d high", None))
+        if chart.get("daily_volatility_pct") is not None:
+            seg.append((f", daily volatility {chart['daily_volatility_pct']:.1f}%", None))
+        seg.append((". ", None))
+    tick = depth.get("tickers") or {}
+    if tick:
+        seg.append(("Exchange depth: ", None))
+        seg.append((f"{tick['markets_seen']} markets", cg_url))
+        seg.append((f", top market {tick['top_market_share_pct']:.0f}% of reported volume", None))
+        if tick.get("median_spread_pct") is not None:
+            seg.append((f", median spread {tick['median_spread_pct']:.2f}%", None))
+        seg.append((". ", None))
     seg.append(("Flags: " + " ".join(f["text"] for f in flags), None))
     memo = "".join(t for t, _ in seg)
     memo_html = "".join(
@@ -397,9 +508,10 @@ def analyze(raw):
         "onchain_error": onchain_error, "comparables": comparables,
         "comparables_category": comparables_category,
         "liquidity": liquidity, "liquidity_error": liquidity_error,
+        "depth": depth,
         "flags": flags, "verdict": verdict, "memo": memo, "memo_html": memo_html,
         "sources": ["CoinGecko API /coins/{id}, /coins/markets, /coins/categories/list, "
-                    "/search, /coins/solana/contract/{mint}",
+                    "/search, /coins/solana/contract/{mint}, /coins/{id}/market_chart, /coins/{id}/tickers",
                     "GeckoTerminal API /networks/solana/tokens/{mint} + /pools (DEX liquidity)",
                     "Solana mainnet RPC" if onchain else "Solana RPC not reached / no mint"],
         "attribution": "Data powered by CoinGecko",
@@ -648,7 +760,7 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
    <span class="coinname">${esc(x.coin.name)}</span><span class="sym">${sym}</span>
    ${x.coin.rank?`<span class="badge">Rank #${x.coin.rank}</span>`:''}
    ${(x.coin.categories||[]).map(k=>`<span class="cat">${esc(k)}</span>`).join('')}</div>
-  <div class="pricerow"><span class="price">${fmt(m.price_usd,6)}</span>${pct(m.change_24h,'24h')}${pct(m.change_7d,'7d')}</div>
+  <div class="pricerow"><span class="price">${fmt(m.price_usd,6)}</span>${pct(m.change_24h,'24h')}${pct(m.change_7d,'7d')}${pct(m.change_30d,'30d')}</div>
   ${spark(m.sparkline_7d,(m.change_7d??0)>=0)}
   <dl class="stats">
    <div class="stat"><dt>Market Cap</dt><dd>${fmt(m.market_cap,0)}</dd></div>
@@ -656,7 +768,9 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
    <div class="stat"><dt>24h Trading Volume</dt><dd>${fmt(m.volume_24h,0)}</dd></div>
    <div class="stat"><dt>Circulating Supply</dt><dd>${num(m.circulating_supply)} ${sym}</dd></div>
    <div class="stat"><dt>Total Supply</dt><dd>${num(m.total_supply)} ${sym}</dd></div>
-   <div class="stat"><dt>All-Time High</dt><dd>${fmt(m.ath_usd,6)}</dd></div>
+   <div class="stat"><dt>All-Time High</dt><dd>${fmt(m.ath_usd,6)}${m.ath_change_pct==null?'':' ('+m.ath_change_pct.toFixed(1)+'%)'}</dd></div>
+   <div class="stat"><dt>24h Range</dt><dd>${fmt(m.low_24h_usd,6)} – ${fmt(m.high_24h_usd,6)}</dd></div>
+   <div class="stat"><dt>Sentiment (CoinGecko votes)</dt><dd>${m.sentiment_up_pct==null?'—':m.sentiment_up_pct.toFixed(0)+'% up'}${m.watchlist_users==null?'':' · '+num(m.watchlist_users)+' watchlists'}</dd></div>
   </dl>
  </section>
  <section class="card verdict ${vcls}"><div class="vtitle">Verdict — ${esc(x.verdict)}</div>
@@ -681,6 +795,7 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
   <dl class="stats">
    <div class="stat"><dt>Total Pool Reserve</dt><dd>${fmt(x.liquidity.total_reserve_usd,0)}</dd></div>
    <div class="stat"><dt>DEX Volume 24h</dt><dd>${fmt(x.liquidity.dex_volume_24h_usd,0)}</dd></div>
+   <div class="stat"><dt>DEX Txns 24h, top pools (buys / sells)</dt><dd>${x.liquidity.dex_txns_24h&&x.liquidity.dex_txns_24h.buys!=null?num(x.liquidity.dex_txns_24h.buys)+' / '+num(x.liquidity.dex_txns_24h.sells):'—'}</dd></div>
   </dl>
   ${(x.liquidity.top_pools||[]).length?`<div class="tblwrap"><table>
    <tr><th>Deepest pools</th><th>DEX</th><th>Reserve</th><th>Volume 24h</th></tr>
@@ -688,6 +803,25 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
    <td>${esc(k.dex)}</td><td>${fmt(k.reserve_usd,0)}</td><td>${fmt(k.volume_24h_usd,0)}</td></tr>`).join('')}</table></div>`:''}
   <p class="note" style="margin:14px 0 0"><a href="${esc(x.liquidity.url)}" target="_blank" rel="noopener">View pools on GeckoTerminal ↗</a></p></section>`
  :`<section class="card"><h2>DEX liquidity</h2><p class="note">${x.solana_mint?'GeckoTerminal pool data was not returned this run.':'No Solana mint, so no DEX pool check was possible.'}</p></section>`}
+ <section class="card"><h2>CoinGecko market depth</h2>
+  ${x.depth&&x.depth.chart_30d?`<dl class="stats">
+   <div class="stat"><dt>30d Return (market_chart)</dt><dd>${x.depth.chart_30d.return_30d_pct>=0?'+':''}${x.depth.chart_30d.return_30d_pct.toFixed(1)}%</dd></div>
+   <div class="stat"><dt>30d High / Low</dt><dd>${fmt(x.depth.chart_30d.high_30d_usd,6)} / ${fmt(x.depth.chart_30d.low_30d_usd,6)}</dd></div>
+   <div class="stat"><dt>Drawdown from 30d High</dt><dd>${x.depth.chart_30d.drawdown_from_30d_high_pct.toFixed(1)}%</dd></div>
+   <div class="stat"><dt>Daily Volatility (30d)</dt><dd>${x.depth.chart_30d.daily_volatility_pct==null?'—':x.depth.chart_30d.daily_volatility_pct.toFixed(1)+'%'}</dd></div>
+  </dl>`:'<p class="note">30d market_chart depth was not returned by CoinGecko this run.</p>'}
+  ${x.depth&&x.depth.tickers?`<dl class="stats">
+   <div class="stat"><dt>Markets Reporting Volume (tickers)</dt><dd>${num(x.depth.tickers.markets_seen)} · ${num(x.depth.tickers.green_trust_markets)} green trust</dd></div>
+   <div class="stat"><dt>Top Market Volume Share</dt><dd>${x.depth.tickers.top_market_share_pct.toFixed(1)}% (top 3: ${x.depth.tickers.top3_share_pct.toFixed(1)}%)</dd></div>
+   <div class="stat"><dt>Median Bid-Ask Spread (top 10)</dt><dd>${x.depth.tickers.median_spread_pct==null?'—':x.depth.tickers.median_spread_pct.toFixed(2)+'%'}</dd></div>
+  </dl>
+  <div class="tblwrap"><table>
+   <tr><th>Deepest markets</th><th>Pair</th><th>Volume 24h</th><th>Trust</th><th>Spread</th></tr>
+   ${x.depth.tickers.top_markets.map(k=>`<tr><td>${k.trade_url?`<a href="${esc(k.trade_url)}" target="_blank" rel="noopener">${esc(k.market)}</a>`:esc(k.market)}</td>
+   <td>${esc(k.pair)}</td><td>${fmt(k.volume_24h_usd,0)}</td><td>${esc(k.trust_score||'—')}</td>
+   <td>${k.spread_pct==null?'—':Number(k.spread_pct).toFixed(2)+'%'}</td></tr>`).join('')}</table></div>`
+  :'<p class="note">Exchange ticker depth was not returned by CoinGecko this run.</p>'}
+ </section>
  <section class="card"><h2>Same-category comparables${x.comparables_category?` — ${esc(x.comparables_category)}`:``}</h2>
   ${x.comparables.length?`<div class="tblwrap"><table>
    <tr><th>Coin</th><th>Price</th><th>24h</th><th>Market Cap</th></tr>

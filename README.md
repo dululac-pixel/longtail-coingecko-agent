@@ -11,9 +11,9 @@ Risk flags cover thin turnover, FDV dilution overhang, sharp 24h moves,
 live mint/freeze authority, top-holder concentration, and thin DEX
 pool liquidity versus market cap.
 
-![LongTail agent on desktop — CoinGecko-style live price, 7d sparkline, market stats, Solana onchain checks and grounded memo](superteam-coingecko-desktop.png)
+![LongTail agent on desktop — CoinGecko-style live price, 7d sparkline, market depth, DEX liquidity, Solana onchain checks, autonomous watch agent and grounded memo](superteam-coingecko-desktop.png)
 
-<img src="superteam-coingecko-mobile-full.png" width="390" alt="LongTail agent on mobile — CoinGecko-style live price, market stats, Solana onchain checks and grounded memo">
+<img src="superteam-coingecko-mobile-full.png" width="390" alt="LongTail agent on mobile — CoinGecko-style live price, market depth, DEX liquidity, Solana onchain checks, autonomous watch agent and grounded memo">
 
 Live demo: https://longtail-coingecko-agent-production.up.railway.app
 Demo video: https://youtu.be/RYkBNy6-mo8
@@ -25,7 +25,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 23 tests
+python3 -m unittest -v # 28 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):
@@ -71,11 +71,22 @@ CoinGecko data is the core of the product:
   exact-symbol match preferred, then best market-cap rank.
 - `GET /coins/solana/contract/{mint}` — resolves a pasted Solana mint
   address directly to its CoinGecko coin.
+- `GET /coins/{id}/market_chart?vs_currency=usd&days=30` — 30d history
+  depth: return, high/low, drawdown from the 30d high, and daily
+  volatility (cached 30 min; high volatility and deep drawdown are
+  risk flags).
+- `GET /coins/{id}/tickers` — exchange depth across CEX and DEX:
+  deepest markets by reported volume, trust score, bid-ask spread,
+  and top-market volume concentration (cached 30 min; concentrated
+  volume and wide spreads are risk flags).
+- Coin detail depth at no extra call: 14d/30d change, ATH distance,
+  24h range, sentiment votes, and watchlist count.
 - GeckoTerminal (CoinGecko's onchain DEX data):
   `GET /networks/solana/tokens/{mint}` for total pool reserve and
   `GET /networks/solana/tokens/{mint}/pools` for the deepest DEX pools
   (name, DEX, reserve, 24h volume) — real DEX liquidity, not a volume
-  proxy. Thin liquidity versus market cap is a risk flag.
+  proxy, plus 24h DEX buys/sells from the same token response. Thin
+  liquidity versus market cap is a risk flag.
 - Optional `COINGECKO_API_KEY` via environment only — never committed.
   `COINGECKO_PLAN=demo` (default) uses `api.coingecko.com` with the
   `x-cg-demo-api-key` header; paid plans (`basic`, `analyst`, `lite`,
@@ -112,6 +123,9 @@ lists:
   not a buy signal and not financial advice.
 - Holder concentration may be missing on a given run (public RPC
   refusal) — the memo states that plainly.
+- Market depth is best-effort per leg: if CoinGecko rate-limits
+  `market_chart` or `tickers` for a token outside cache, that card
+  says so honestly and the rest of the analysis still stands.
 - Coins with no Solana mint in CoinGecko get a market memo only, and
   the agent says no onchain check was possible.
 
