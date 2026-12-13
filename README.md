@@ -10,6 +10,8 @@ and writes a short memo where every figure is traceable to its source.
 Risk flags cover thin turnover, FDV dilution overhang, sharp 24h moves,
 live mint/freeze authority, and top-holder concentration.
 
+![LongTail agent on desktop — CoinGecko-style live price, 7d sparkline, market stats, Solana onchain checks and grounded memo](superteam-coingecko-desktop.png)
+
 <img src="superteam-coingecko-mobile-full.png" width="390" alt="LongTail agent on mobile — CoinGecko-style live price, market stats, Solana onchain checks and grounded memo">
 
 Live demo: https://longtail-coingecko-agent-production.up.railway.app
