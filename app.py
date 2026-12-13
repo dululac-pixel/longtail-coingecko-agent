@@ -8,7 +8,7 @@ Solana mainnet RPC (supply, mint/freeze authority, largest holders).
 Every figure in the memo is traceable to one of those two sources.
 No API key is committed; COINGECKO_API_KEY is optional (demo/analyst key).
 """
-import json, os, re, urllib.request, urllib.parse
+import json, os, re, threading, time, urllib.error, urllib.request, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CG = "https://api.coingecko.com/api/v3"
@@ -22,12 +22,56 @@ def _open(req, timeout=20):
     # locally it is a no-op. Never print headers (key stays secret).
     return urllib.request.build_opener(urllib.request.ProxyHandler()).open(req, timeout=timeout)
 
+# CoinGecko free tier rate-limits hard (429), especially from shared
+# hosting IPs. Defences: 10-minute in-memory cache per path, requests
+# serialised with pacing, bounded retry honouring Retry-After, and
+# stale cache served instead of an error when upstream is limited.
+_CACHE = {}
+_CACHE_TTL = float(os.getenv("CG_CACHE_TTL", "600"))
+_CG_LOCK = threading.Lock()
+_last_cg_call = [0.0]
+
 def cg(path):
-    h = {"User-Agent": "LongTailAgent/1.0", "Accept": "application/json"}
-    if KEY:
-        h["x-cg-demo-api-key"] = KEY
-    with _open(urllib.request.Request(CG + path, headers=h)) as r:
-        return json.load(r)
+    now = time.time()
+    hit = _CACHE.get(path)
+    if hit and now - hit[0] < _CACHE_TTL:
+        return hit[1]
+    with _CG_LOCK:  # single-flight: concurrent visitors share one call
+        hit = _CACHE.get(path)
+        if hit and time.time() - hit[0] < _CACHE_TTL:
+            return hit[1]
+        h = {"User-Agent": "LongTailAgent/1.0", "Accept": "application/json"}
+        if KEY:
+            h["x-cg-demo-api-key"] = KEY
+        last = None
+        for attempt in range(3):
+            wait = 2.0 - (time.time() - _last_cg_call[0])
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                _last_cg_call[0] = time.time()
+                with _open(urllib.request.Request(CG + path, headers=h)) as r:
+                    data = json.load(r)
+                _CACHE[path] = (time.time(), data)
+                return data
+            except urllib.error.HTTPError as e:
+                last = e
+                if e.code != 429 or attempt == 2:
+                    break
+                try:
+                    delay = min(float(e.headers.get("Retry-After") or 0), 30)
+                except (TypeError, ValueError):
+                    delay = 0
+                time.sleep(delay or (5 * (attempt + 1)))  # 5s, then 10s
+            except Exception as e:
+                last = e
+                break
+        if hit:  # stale beats an error page for the judge
+            return hit[1]
+        if isinstance(last, urllib.error.HTTPError) and last.code == 429:
+            raise RuntimeError("CoinGecko is rate-limiting right now — "
+                               "wait a minute and run it again.") from None
+        raise last
 
 def rpc(method, params):
     # Public RPCs rate-limit (429). Try each endpoint once, then stop —
@@ -48,8 +92,18 @@ def rpc(method, params):
             last = e
     raise last
 
+_ONCHAIN_CACHE = {}
+
 def solana_onchain(mint):
     """Read mint account + supply + largest holders from Solana mainnet."""
+    hit = _ONCHAIN_CACHE.get(mint)
+    if hit and time.time() - hit[0] < 300:
+        return hit[1]
+    out = _solana_onchain_live(mint)
+    _ONCHAIN_CACHE[mint] = (time.time(), out)
+    return out
+
+def _solana_onchain_live(mint):
     info = rpc("getAccountInfo", [mint, {"encoding": "jsonParsed"}])
     supply = rpc("getTokenSupply", [mint])
     try:  # heaviest call; some public RPCs refuse it — degrade honestly
@@ -171,27 +225,28 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LongTail — Solana token due-diligence agent</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#05070f;color:#eaf6ff;font-family:"Plus Jakarta Sans",system-ui,sans-serif}
+*{box-sizing:border-box}html,body{overflow-x:hidden;max-width:100%}body{margin:0;overflow-wrap:break-word;background:#05070f;color:#eaf6ff;font-family:"Plus Jakarta Sans",system-ui,sans-serif}
 .glow{position:fixed;inset:0;background:radial-gradient(700px 420px at 15% -5%,rgba(0,229,255,.20),transparent 60%),radial-gradient(700px 420px at 90% 0%,rgba(255,0,200,.16),transparent 60%);pointer-events:none}
-main{max-width:1080px;margin:auto;padding:48px 20px 70px;position:relative}
-h1{font-size:clamp(38px,6vw,68px);line-height:1.02;margin:10px 0}
+main{width:100%;max-width:1080px;margin:auto;padding:48px 20px 70px;position:relative}
+h1{font-size:clamp(34px,11vw,68px);overflow-wrap:break-word;line-height:1.02;margin:10px 0}
 .grad{background:linear-gradient(90deg,#00e5ff,#7c4dff,#ff00c8);-webkit-background-clip:text;color:transparent}
 .sub{color:#a9c4d8;font-size:18px;max-width:640px;line-height:1.55}
-.pill{display:inline-block;border:1px solid rgba(0,229,255,.4);color:#8ef3ff;border-radius:999px;padding:6px 14px;font-size:13px}
+.pill{display:inline-block;max-width:100%;overflow-wrap:anywhere;border:1px solid rgba(0,229,255,.4);color:#8ef3ff;border-radius:999px;padding:6px 14px;font-size:13px}
 .bar{display:flex;gap:10px;flex-wrap:wrap;margin:30px 0 12px}
-input{flex:1;min-width:220px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.16);color:#fff;border-radius:16px;padding:16px 18px;font-size:17px}
+input{flex:1 1 220px;min-width:0;width:100%;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.16);color:#fff;border-radius:16px;padding:16px 18px;font-size:17px}
 button{background:linear-gradient(90deg,#00e5ff,#ff00c8);border:0;color:#04121a;font-weight:800;border-radius:16px;padding:16px 26px;font-size:16px;cursor:pointer}
 .chips button{background:rgba(255,255,255,.07);color:#cfeeff;font-weight:600;padding:9px 15px;border-radius:999px;font-size:14px}
 .card{background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.11);border-radius:24px;padding:24px;margin-top:18px;backdrop-filter:blur(10px)}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:14px}.stat{min-width:0}
 .stat b{display:block;font-size:clamp(18px,2.4vw,26px);margin-top:6px;overflow-wrap:anywhere}.stat span{color:#8fb2c9;font-size:13px}
-.verdict{font-size:30px;font-weight:900}.memo{line-height:1.65;color:#d7ecfa;font-size:17px}
+.verdict{font-size:clamp(22px,7vw,30px);font-weight:900;overflow-wrap:anywhere;line-height:1.2}.memo{overflow-wrap:anywhere;line-height:1.65;color:#d7ecfa;font-size:17px}
 .flag{padding:12px 16px;border-radius:14px;margin:9px 0;background:rgba(255,190,0,.10);border:1px solid rgba(255,190,0,.35)}
 .flag.risk{background:rgba(255,60,90,.12);border-color:rgba(255,60,90,.45)}
 .flag.ok{background:rgba(0,255,170,.10);border-color:rgba(0,255,170,.4)}
-table{width:100%;border-collapse:collapse}td,th{padding:10px 8px;border-bottom:1px solid rgba(255,255,255,.09);text-align:left}
+table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{overflow-wrap:anywhere}td,th{padding:10px 8px;border-bottom:1px solid rgba(255,255,255,.09);text-align:left}
 .mono{font-family:ui-monospace,monospace;word-break:break-all;font-size:13px;color:#9fd8f2}
 footer{color:#7d9db4;margin-top:34px;font-size:14px;line-height:1.6}a{color:#6ee7ff}
+@media(max-width:640px){main{padding:28px 16px 48px}.sub{font-size:16px}.bar{flex-direction:column}.bar input{flex:none;height:auto}.bar button{width:100%}.chips{display:flex;flex-wrap:wrap;gap:8px}.card{padding:18px 16px;border-radius:20px}.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.stat b{font-size:18px}td,th{padding:8px 4px;font-size:13px}footer{overflow-wrap:anywhere}}
 </style></head><body><div class="glow"></div><main>
 <span class="pill">Superteam Long Tail · CoinGecko × Solana</span>
 <h1>LongTail<br><span class="grad">due-diligence agent</span></h1>
