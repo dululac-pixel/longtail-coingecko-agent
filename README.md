@@ -13,7 +13,7 @@ pool liquidity versus market cap.
 
 ![LongTail agent on desktop — CoinGecko-style live price, 7d sparkline, market depth, DEX liquidity, Solana onchain checks, autonomous watch agent and grounded memo](superteam-coingecko-desktop-latest.png)
 
-<img src="superteam-coingecko-mobile-full.png" width="390" alt="LongTail agent on mobile — CoinGecko-style live price, market depth, DEX liquidity, Solana onchain checks, autonomous watch agent and grounded memo">
+<img src="superteam-coingecko-mobile-latest.png" width="390" alt="LongTail agent on mobile — CoinGecko-style live price, market depth, DEX liquidity, Solana onchain checks, autonomous watch agent and grounded memo">
 
 Live demo: https://longtail-coingecko-agent-production.up.railway.app
 Demo video: https://youtu.be/RYkBNy6-mo8
@@ -25,7 +25,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 38 tests
+python3 -m unittest -v # 49 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):
@@ -36,7 +36,7 @@ docker build -t longtail . && docker run -p 8000:8000 longtail
 
 API: `GET /api/bonk`, `GET /api/jupiter-exchange-solana`, `GET /api/agent`
 (autonomous watch agent status), `GET /api/stream` (CoinGecko WebSocket
-status), `GET /healthz`.
+status), `GET /api/discovery` (Solana pool discovery), `GET /healthz`.
 
 ## Autonomous watch agent
 
@@ -52,7 +52,12 @@ sequential and paced through the same cache/retry path as the UI, so
 the agent never hammers CoinGecko or public RPCs; a failed scan is
 recorded honestly as an error entry, never fabricated. Status, latest
 decisions and alerts: `GET /api/agent` and the "Autonomous watch agent"
-panel on the live page. Headless modes: `python3 app.py --agent-once`
+panel on the live page. Scan state persists to `AGENT_STATE_FILE`
+(default `/tmp/longtail-agent-state.json`, atomic replace; point it at
+a mounted volume for cross-deploy history) and is restored on startup,
+and each token's result is published the moment it lands — so the
+panel is never blank after a deploy or restart, it fills in token by
+token and says a scan is in progress. Headless modes: `python3 app.py --agent-once`
 (one pass, JSON to stdout) and `python3 app.py --agent-loop`. The
 agent never trades and never moves funds.
 
@@ -125,6 +130,22 @@ CoinGecko data is the core of the product:
   `COINGECKO_PLAN=basic` (or analyst/lite/pro) with a matching paid
   `COINGECKO_API_KEY` and the same code streams the watchlist live.
   `COINGECKO_WS=0` disables it.
+- **CoinGecko Pools Megafilter** (`GET /onchain/pools/megafilter`,
+  coingecko.com/learn/megafilter-endpoint): screens Solana pools by
+  reserve/volume quality floor (`networks=solana`,
+  `reserve_in_usd_min`, `h24_volume_usd_min`,
+  `sort=reserve_in_usd_desc`, cached 30 min) and reports where the
+  analyzed token's pool ranks in that screen. Per CoinGecko docs the
+  Megafilter is a premium endpoint, **Analyst tier or above** (Basic
+  is not enough), so on the demo deployment the agent does not call
+  it and states that plainly in the `megafilter` field instead of
+  claiming a screen; set `COINGECKO_PLAN=analyst` (or lite/pro) with a
+  matching paid key and the same code runs it live.
+  `COINGECKO_MEGAFILTER=0` disables it. Pool discovery that runs on
+  any plan lives at `GET /api/discovery` and the "Solana pool
+  discovery" panel: GeckoTerminal trending + new Solana pools
+  (`/networks/solana/trending_pools`, `/networks/solana/new_pools`),
+  labelled as GeckoTerminal data, never as Megafilter.
 - GeckoTerminal (CoinGecko's onchain DEX data):
   `GET /networks/solana/tokens/{mint}` for total pool reserve and
   `GET /networks/solana/tokens/{mint}/pools` for the deepest DEX pools
@@ -137,10 +158,16 @@ CoinGecko data is the core of the product:
   `pro`, `pro+`, `enterprise`) use `pro-api.coingecko.com` with the
   `x-cg-pro-api-key` header, per CoinGecko docs. Keyless public API
   also works with lower limits.
-- Attribution follows the CoinGecko Brand Attribution Guide: "Data
-  powered by" next to the linked CoinGecko logo, and "On-chain data
-  powered by" next to the linked GeckoTerminal logo, shown close to
-  the data (Sources card and footer).
+- Attribution follows the CoinGecko Brand Attribution Guide
+  (brand.coingecko.com/resources/attribution-guide): "Data powered
+  by" next to the linked CoinGecko logo, and "On-chain data powered
+  by" next to the linked GeckoTerminal logo, shown close to the data
+  (Sources card and footer), with the guide's optional UTM. The guide
+  says to download the actual SVG/PNG logos from the Brand Kit (not
+  the sample images): drop them in as `assets/coingecko-logo.svg`
+  and `assets/geckoterminal-logo.svg` (or `.png`) and they are served
+  and used automatically; until then the official site favicon brand
+  symbol is used, linked the same way.
 - Every figure in the memo is a hyperlink to its source: price,
   market cap and volume to the CoinGecko coin page; supply and holder
   share to Solscan; DEX reserve to GeckoTerminal.
@@ -170,9 +197,11 @@ lists:
 - Market depth is best-effort per leg: if CoinGecko rate-limits
   `market_chart` or `tickers` for a token outside cache, that card
   says so honestly and the rest of the analysis still stands.
-- WebSocket streaming needs a paid CoinGecko plan (Basic & above);
-  the demo deployment shows the honest not-connected status and runs
-  on REST + MCP. No stream is claimed without a live connection.
+- WebSocket streaming needs a paid CoinGecko plan (Basic & above)
+  and the Pools Megafilter needs Analyst or above; the demo
+  deployment shows both honest not-run statuses and runs on REST +
+  MCP + GeckoTerminal discovery. Neither is claimed without a live
+  paid-plan call.
 - MCP depth uses the keyless MCP server with shared rate limits, so
   it can occasionally be unavailable; the card and memo say so.
   Honeypot status is often "unknown" upstream and is shown as such.

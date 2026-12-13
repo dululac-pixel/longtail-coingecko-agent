@@ -538,6 +538,110 @@ async function run(client) {{
         _MCP_CACHE[mint] = (time.time(), out)
         return out
 
+# --- CoinGecko Pools Megafilter + pool discovery ---------------------------
+# Official docs (coingecko.com/learn/megafilter-endpoint +
+# docs.coingecko.com/reference/onchain-pools-overview): the Megafilter
+# (GET /onchain/pools/megafilter) screens pools across networks/DEXs by
+# reserve, volume, FDV, age, txns and more, sorted e.g.
+# reserve_in_usd_desc / h24_volume_usd_desc / h6_trending. It is a
+# premium endpoint: Analyst tier or above (Basic is NOT enough), on
+# pro-api.coingecko.com with the x-cg-pro-api-key header. The demo
+# deployment therefore does not call it and says so plainly; set
+# COINGECKO_PLAN=analyst (or lite/pro) + a matching paid key and the
+# same code runs the screen live. Until then, pool discovery runs on
+# GeckoTerminal's free trending/new pools endpoints (same onchain
+# data family), labelled as exactly that — never as Megafilter.
+MEGAFILTER_PLANS = {"analyst", "lite", "pro", "pro+", "proplus", "enterprise"}
+
+def megafilter_eligible(plan=None, key=None):
+    plan = PLAN if plan is None else plan
+    key = KEY if key is None else key
+    return (plan or "").strip().lower() in MEGAFILTER_PLANS and bool(key) \
+        and os.getenv("COINGECKO_MEGAFILTER", "1") != "0"
+
+def megafilter_status():
+    ok = megafilter_eligible()
+    return {"eligible": ok, "plan": PLAN,
+            "endpoint": "GET /onchain/pools/megafilter",
+            "requirement": "CoinGecko Pools Megafilter is Analyst tier or "
+                           "above (pro-api + x-cg-pro-api-key); current "
+                           f"plan is {PLAN}, so the screen is not run and "
+                           "discovery falls back to GeckoTerminal trending "
+                           "pools." if not ok else
+                           "Analyst+ plan configured; Megafilter screen live."}
+
+def _pool_row(item, included):
+    a = item.get("attributes") or {}
+    rel = item.get("relationships") or {}
+    def _inc(kind):
+        ref = ((rel.get(kind) or {}).get("data") or {})
+        return included.get((ref.get("type"), ref.get("id")), {})
+    base = _inc("base_token"); dex = _inc("dex")
+    vol = a.get("volume_usd") or {}
+    return {"name": a.get("name"),
+            "address": a.get("address"),
+            "dex": (dex.get("attributes") or {}).get("name") or
+                   ((rel.get("dex") or {}).get("data") or {}).get("id"),
+            "base_token_address": (base.get("attributes") or {}).get("address"),
+            "base_token_symbol": (base.get("attributes") or {}).get("symbol"),
+            "reserve_usd": _num(a.get("reserve_in_usd")),
+            "volume_24h_usd": _num(vol.get("h24")),
+            "fdv_usd": _num(a.get("fdv_usd")),
+            "pool_created_at": a.get("pool_created_at")}
+
+def megafilter_screen(mint=None, reserve_min=10000, volume_min=10000):
+    """One Megafilter page: Solana pools passing a reserve+volume
+    quality floor, deepest first, and where this token's pool sits in
+    that screen. Analyst+ only; returns the honest status otherwise."""
+    if not megafilter_eligible():
+        return {"status": megafilter_status(), "pools": [], "match": None}
+    path = ("/onchain/pools/megafilter?page=1&networks=solana"
+            f"&reserve_in_usd_min={int(reserve_min)}"
+            f"&h24_volume_usd_min={int(volume_min)}"
+            "&sort=reserve_in_usd_desc&include=base_token,dex")
+    data = cg(path, ttl=1800)  # cached 30 min, aligned with agent scans
+    included = {(i.get("type"), i.get("id")): i
+                for i in data.get("included") or []}
+    pools = [_pool_row(p, included) for p in data.get("data") or []]
+    match = None
+    if mint:
+        for rank, p in enumerate(pools, 1):
+            if p["base_token_address"] == mint:
+                match = {"rank_in_screen": rank, **p}
+                break
+    return {"status": megafilter_status(), "screen": {
+                "network": "solana", "reserve_min_usd": reserve_min,
+                "volume_24h_min_usd": volume_min,
+                "sort": "reserve_in_usd_desc", "pools_seen": len(pools)},
+            "pools": pools[:10], "match": match,
+            "source": "CoinGecko Pools Megafilter /onchain/pools/megafilter"}
+
+def discovery(limit=8):
+    """Pool discovery that runs on any plan: GeckoTerminal trending +
+    new Solana pools (free onchain endpoints, cached). When an
+    Analyst+ key is configured the Megafilter screen is included too."""
+    out = {"megafilter": megafilter_status(), "trending": [], "new": [],
+           "source": "GeckoTerminal /networks/solana/trending_pools + "
+                     "/networks/solana/new_pools"}
+    for key, path in (("trending", "/networks/solana/trending_pools"
+                                   "?include=base_token,dex"),
+                      ("new", "/networks/solana/new_pools"
+                              "?include=base_token,dex")):
+        try:
+            data = gt(path)
+            included = {(i.get("type"), i.get("id")): i
+                        for i in data.get("included") or []}
+            out[key] = [_pool_row(p, included)
+                        for p in (data.get("data") or [])[:limit]]
+        except Exception as e:  # honest empty leg, never fabricated
+            out[key + "_error"] = str(e)
+    if megafilter_eligible():
+        try:
+            out["megafilter_screen"] = megafilter_screen()
+        except Exception as e:
+            out["megafilter_error"] = str(e)
+    return out
+
 def analyze(raw):
     d = _resolve_coin(raw)
     coin_id = d["id"]
@@ -584,6 +688,12 @@ def analyze(raw):
             mcp = mcp_depth(mint)
         except Exception as e:  # honest partial result, never fabricated
             mcp_error = str(e)
+    mega, mega_error = None, None
+    if mint:
+        try:
+            mega = megafilter_screen(mint)
+        except Exception as e:  # honest partial result, never fabricated
+            mega_error = str(e)
     flags = risk_flags(market, onchain, liquidity, depth, mcp)
     verdict = ("CAUTION" if any(f["level"] == "risk" for f in flags)
                else "WATCH" if any(f["level"] == "watch" for f in flags) else "CLEAN CHECKS")
@@ -653,6 +763,19 @@ def analyze(raw):
         seg.append((". ", None))
     elif mint:
         seg.append(("CoinGecko MCP depth was not returned this run. ", None))
+    if mega and mega.get("pools"):
+        scr = mega["screen"]
+        seg.append(("CoinGecko Megafilter screen: ", None))
+        seg.append((f"{scr['pools_seen']} Solana pools pass the "
+                    f"${scr['reserve_min_usd']:,.0f} reserve + "
+                    f"${scr['volume_24h_min_usd']:,.0f} volume floor",
+                    "https://docs.coingecko.com/reference/onchain-pools-overview"))
+        if mega.get("match"):
+            seg.append((f"; this token's deepest screened pool ranks "
+                        f"#{mega['match']['rank_in_screen']} by reserve", None))
+        else:
+            seg.append(("; this token is not in the top screened page", None))
+        seg.append((". ", None))
     stream_latest = None
     with _WS_LOCK:
         stream_latest = _WS["latest"].get(coin_id) or _WS["latest"].get(mint)
@@ -674,6 +797,7 @@ def analyze(raw):
         "comparables_category": comparables_category,
         "liquidity": liquidity, "liquidity_error": liquidity_error,
         "depth": depth, "mcp": mcp, "mcp_error": mcp_error,
+        "megafilter": mega, "megafilter_error": mega_error,
         "stream": {"status": ws_status(), "latest": stream_latest},
         "flags": flags, "verdict": verdict, "memo": memo, "memo_html": memo_html,
         "sources": ["CoinGecko API /coins/{id}, /coins/markets, /coins/categories/list, "
@@ -683,6 +807,9 @@ def analyze(raw):
                     "onchain token info + top holders + holders chart",
                     "CoinGecko WebSocket CGSimplePrice + OnchainSimpleTokenPrice "
                     "(paid plan Basic & above; status in stream field)",
+                    "CoinGecko Pools Megafilter /onchain/pools/megafilter "
+                    "(Analyst tier or above; status in megafilter field) + "
+                    "GeckoTerminal trending/new pools discovery (/api/discovery)",
                     "Solana mainnet RPC" if onchain else "Solana RPC not reached / no mint"],
         "attribution": "Data powered by CoinGecko",
     }
@@ -697,12 +824,64 @@ def analyze(raw):
 WATCHLIST = [t.strip() for t in os.getenv(
     "AGENT_WATCHLIST", "BONK,JUP,PYTH,WIF").split(",") if t.strip()][:8]
 WATCH_INTERVAL = max(300, int(os.getenv("AGENT_INTERVAL_SECONDS", "1800")))
+# Scan state persists to disk (atomic replace) and is restored on
+# startup, so a restart never blanks the panel. On hosts with an
+# ephemeral filesystem (Railway without a volume) a fresh deploy still
+# starts empty — that is why each token's result is also published
+# progressively the moment it lands, instead of only at end of scan:
+# the panel fills in token by token and says a scan is in progress.
+# Point AGENT_STATE_FILE at a mounted volume for cross-deploy history.
+AGENT_STATE_FILE = os.getenv("AGENT_STATE_FILE", "/tmp/longtail-agent-state.json")
 _AGENT = {"started_at": None, "last_scan_at": None, "next_scan_at": None,
-          "scans": 0, "latest": [], "alerts": [], "running": False}
+          "scans": 0, "latest": [], "alerts": [], "running": False,
+          "scan_in_progress": False, "current_query": None,
+          "restored_from_state": False}
 _AGENT_LOCK = threading.Lock()
 
 def _now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+def _agent_persist_locked():
+    """Write scan state atomically. Caller holds _AGENT_LOCK.
+    Best-effort: a read-only fs must never kill the agent."""
+    if not AGENT_STATE_FILE:
+        return False
+    try:
+        tmp = AGENT_STATE_FILE + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({k: _AGENT[k] for k in
+                       ("last_scan_at", "next_scan_at", "scans",
+                        "latest", "alerts")}, fh)
+        os.replace(tmp, AGENT_STATE_FILE)
+        return True
+    except OSError:
+        return False
+
+def agent_restore(path=None):
+    """Restore latest/alerts/scan count from the state file, if any.
+    Only entries for the current watchlist are kept; a corrupt or
+    missing file is a clean start, never an error."""
+    path = AGENT_STATE_FILE if path is None else path
+    if not path:
+        return False
+    try:
+        with open(path) as fh:
+            saved = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    latest = [e for e in saved.get("latest", [])
+              if isinstance(e, dict) and e.get("query") in WATCHLIST]
+    if not latest:
+        return False
+    with _AGENT_LOCK:
+        _AGENT["latest"] = latest
+        _AGENT["alerts"] = [a for a in saved.get("alerts", [])
+                            if isinstance(a, dict)][:50]
+        _AGENT["scans"] = int(saved.get("scans") or 0)
+        _AGENT["last_scan_at"] = saved.get("last_scan_at")
+        _AGENT["next_scan_at"] = saved.get("next_scan_at")
+        _AGENT["restored_from_state"] = True
+    return True
 
 def decide_action(result):
     """Grounded decision from the flags — the agent's own call, no LLM
@@ -722,7 +901,10 @@ def agent_scan(watchlist=None, analyze_fn=None):
     entries, alerts = [], []
     with _AGENT_LOCK:
         previous = {e["query"]: e for e in _AGENT["latest"]}
+        _AGENT["scan_in_progress"] = True
     for query in (watchlist or WATCHLIST):
+        with _AGENT_LOCK:
+            _AGENT["current_query"] = query
         try:
             r = analyze_fn(query)
             decision = decide_action(r)
@@ -741,6 +923,17 @@ def agent_scan(watchlist=None, analyze_fn=None):
                      "flags": [], "memo": "", "scanned_at": _now_iso(),
                      "error": str(e)}
         entries.append(entry)
+        # Progressive publish: this token's fresh result replaces its
+        # old row immediately (other rows keep their last result), so
+        # the panel is never blank while a scan is still running —
+        # including the very first scan after a deploy.
+        with _AGENT_LOCK:
+            merged = {e["query"]: e for e in _AGENT["latest"]}
+            merged[query] = entry
+            order = {q: i for i, q in enumerate(watchlist or WATCHLIST)}
+            _AGENT["latest"] = sorted(merged.values(),
+                                      key=lambda e: order.get(e["query"], 99))
+            _agent_persist_locked()
         old = previous.get(query)
         if old and old["verdict"] != entry["verdict"]:
             alerts.append({"at": entry["scanned_at"], "query": query,
@@ -757,14 +950,10 @@ def agent_scan(watchlist=None, analyze_fn=None):
         _AGENT["last_scan_at"] = _now_iso()
         _AGENT["next_scan_at"] = datetime.fromtimestamp(
             time.time() + WATCH_INTERVAL, timezone.utc).isoformat(timespec="seconds")
+        _AGENT["scan_in_progress"] = False
+        _AGENT["current_query"] = None
+        _agent_persist_locked()
         snapshot = dict(_AGENT)
-    state_file = os.getenv("AGENT_STATE_FILE", "")
-    if state_file:
-        try:
-            with open(state_file, "w") as fh:
-                json.dump(snapshot, fh, indent=2)
-        except OSError:
-            pass  # state file is best-effort; memory is the source of truth
     return snapshot
 
 def agent_status():
@@ -776,6 +965,10 @@ def agent_status():
                 "next_scan_at": _AGENT["next_scan_at"],
                 "scans_completed": _AGENT["scans"],
                 "running": _AGENT["running"],
+                "scan_in_progress": _AGENT["scan_in_progress"],
+                "current_query": _AGENT["current_query"],
+                "restored_from_state": _AGENT["restored_from_state"],
+                "state_persisted": bool(AGENT_STATE_FILE),
                 "latest": list(_AGENT["latest"]),
                 "alerts": list(_AGENT["alerts"]),
                 "stream": ws_status(),
@@ -791,7 +984,9 @@ def _agent_loop():
         try:
             agent_scan()
         except Exception:
-            pass  # a failed pass never kills the agent; next scan retries
+            with _AGENT_LOCK:  # never leave the panel stuck "scanning"
+                _AGENT["scan_in_progress"] = False
+                _AGENT["current_query"] = None
         time.sleep(WATCH_INTERVAL)
 
 def start_agent():
@@ -800,6 +995,7 @@ def start_agent():
     agent, not only a form waiting for a human."""
     if os.getenv("AGENT_WATCH", "1") == "0":
         return None
+    agent_restore()  # last scan back on the panel before the first pass
     t = threading.Thread(target=_agent_loop, daemon=True, name="longtail-agent")
     t.start()
     return t
@@ -1131,10 +1327,11 @@ authority, supply, holder concentration. Every number traceable to its source.</
 <div id="out"></div>
 <section class="card" id="streamcard"><h2>CoinGecko WebSocket stream</h2><p class="note" id="streamnote">Loading stream status…</p><div id="streamout"></div></section>
 <section class="card" id="agentcard"><h2>Autonomous watch agent</h2><p class="note" id="agentnote">Loading agent status…</p><div id="agentout"></div></section>
+<section class="card" id="discoverycard"><h2>Solana pool discovery</h2><p class="note" id="discoverynote">Loading trending pools…</p><div id="discoveryout"></div></section>
 <footer><span class="attr">Data powered by
-<a href="https://www.coingecko.com/en/api?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img src="https://www.coingecko.com/favicon.ico" alt="CoinGecko logo" width="22" height="22"> <span class="wm">CoinGecko</span></a>
+<a href="https://www.coingecko.com/en/api?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="coingecko" src="https://www.coingecko.com/favicon.ico" alt="CoinGecko logo" width="22" height="22" onerror="this.style.display='none'"> <span class="wm">CoinGecko</span></a>
 · On-chain data powered by
-<a href="https://www.geckoterminal.com?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img src="https://www.geckoterminal.com/favicon.ico" alt="GeckoTerminal logo" width="22" height="22"> <span class="wm">GeckoTerminal</span></a></span>
+<a href="https://www.geckoterminal.com?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="geckoterminal" src="https://www.geckoterminal.com/favicon.ico" alt="GeckoTerminal logo" width="22" height="22" onerror="this.style.display='none'"> <span class="wm">GeckoTerminal</span></a></span>
 Onchain reads from Solana mainnet RPC · Not financial advice. A clean check is not a buy signal.</footer>
 </main><script>
 const out=document.getElementById('out'),c=document.getElementById('c');
@@ -1237,6 +1434,18 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
   <p class="note" style="margin:14px 0 0">Via the CoinGecko MCP <b>execute</b> tool (token info + top holders + holders chart), cached 30 min.</p>`
   :`<p class="note">${x.solana_mint?'CoinGecko MCP depth was not returned this run.':'No Solana mint, so no MCP onchain depth was possible.'}</p>`}
  </section>
+ <section class="card"><h2>CoinGecko Megafilter pool screen</h2>
+  ${x.megafilter&&x.megafilter.pools&&x.megafilter.pools.length?`<dl class="stats">
+   <div class="stat"><dt>Screen</dt><dd>Solana pools · reserve ≥ ${fmt(x.megafilter.screen.reserve_min_usd,0)} · 24h volume ≥ ${fmt(x.megafilter.screen.volume_24h_min_usd,0)}</dd></div>
+   <div class="stat"><dt>Pools Passing (top page)</dt><dd>${num(x.megafilter.screen.pools_seen)}</dd></div>
+   <div class="stat"><dt>This Token in Screen</dt><dd>${x.megafilter.match?'#'+x.megafilter.match.rank_in_screen+' by reserve ('+esc(x.megafilter.match.name||'')+')':'Not in top screened page'}</dd></div>
+  </dl>
+  <div class="tblwrap"><table>
+   <tr><th>Deepest screened pools</th><th>DEX</th><th>Reserve</th><th>Volume 24h</th></tr>
+   ${x.megafilter.pools.map(k=>`<tr><td>${esc(k.name||'—')}</td><td>${esc(k.dex||'—')}</td>
+   <td>${fmt(k.reserve_usd,0)}</td><td>${fmt(k.volume_24h_usd,0)}</td></tr>`).join('')}</table></div>`
+  :`<p class="note">${esc((x.megafilter&&x.megafilter.status&&x.megafilter.status.requirement)||x.megafilter_error||'Megafilter screen was not run this run.')} Live pool discovery below runs on GeckoTerminal trending/new pools.</p>`}
+ </section>
  <section class="card"><h2>Same-category comparables${x.comparables_category?` — ${esc(x.comparables_category)}`:``}</h2>
   ${x.comparables.length?`<div class="tblwrap"><table>
    <tr><th>Coin</th><th>Price</th><th>24h</th><th>Market Cap</th></tr>
@@ -1246,22 +1455,22 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
   :'<p class="note">No same-category comparables were returned by CoinGecko this run.</p>'}
  </section>
  <section class="card"><h2>Sources</h2><p class="src">${x.sources.map(esc).join('<br>')}</p>
-  <p class="attr">Data powered by <a href="https://www.coingecko.com/en/api?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img src="https://www.coingecko.com/favicon.ico" alt="CoinGecko logo" width="22" height="22"> <span class="wm">CoinGecko</span></a>
-  · On-chain data powered by <a href="https://www.geckoterminal.com?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img src="https://www.geckoterminal.com/favicon.ico" alt="GeckoTerminal logo" width="22" height="22"> <span class="wm">GeckoTerminal</span></a></p></section>`;
+  <p class="attr">Data powered by <a href="https://www.coingecko.com/en/api?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="coingecko" src="https://www.coingecko.com/favicon.ico" alt="CoinGecko logo" width="22" height="22" onerror="this.style.display='none'"> <span class="wm">CoinGecko</span></a>
+  · On-chain data powered by <a href="https://www.geckoterminal.com?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="geckoterminal" src="https://www.geckoterminal.com/favicon.ico" alt="GeckoTerminal logo" width="22" height="22" onerror="this.style.display='none'"> <span class="wm">GeckoTerminal</span></a></p></section>`;
  }catch(e){out.innerHTML=`<div class="card err">Could not analyze “${esc(id)}”: ${esc(e.message)} Try a ticker like <b>JUP</b>, a Solana mint address, or a coin id like <b>bonk</b>.</div>`}}
 document.getElementById('f').onsubmit=e=>{e.preventDefault();run(c.value.trim())};
 document.querySelectorAll('.chips button').forEach(b=>b.onclick=()=>{c.value=b.dataset.c;run(b.dataset.c)});
 run('bonk');
 async function agent(){try{const r=await fetch('/api/agent');const a=await r.json();
  document.getElementById('agentnote').textContent=
-  `Scans ${a.watchlist.join(', ')} every ${Math.round(a.interval_seconds/60)} min without human input · scans completed: ${a.scans_completed} · last: ${a.last_scan_at||'pending'} · next: ${a.next_scan_at||'—'} · ${a.policy}`;
+  `Scans ${a.watchlist.join(', ')} every ${Math.round(a.interval_seconds/60)} min without human input · scans completed: ${a.scans_completed} · last: ${a.last_scan_at||'pending'} · next: ${a.next_scan_at||'—'}${a.scan_in_progress?' · scanning now'+(a.current_query?' ('+a.current_query+')':'')+' — rows update as each token lands':''}${a.restored_from_state?' · restored last scan from persisted state':''} · ${a.policy}`;
  document.getElementById('agentout').innerHTML=a.latest.length?
   `<div class="tblwrap"><table><tr><th>Token</th><th>Price</th><th>24h</th><th>Verdict</th><th>Agent decision</th></tr>
    ${a.latest.map(e=>`<tr><td>${esc(e.symbol)}</td><td>${fmt(e.price_usd,6)}</td>
    <td>${e.change_24h==null?'—':e.change_24h.toFixed(2)+'%'}</td><td>${esc(e.verdict)}</td>
    <td>${esc(e.action)}</td></tr>`).join('')}</table></div>`+
    (a.alerts.length?`<p class="note" style="margin:12px 0 0">Alerts: ${a.alerts.slice(0,5).map(x=>esc(x.query)+' '+esc(x.from||'—')+' → '+esc(x.to)).join(' · ')}</p>`:'')
-  :'<p class="note">First autonomous scan is running…</p>';
+  :`<p class="note">${a.scan_in_progress?'First autonomous scan is running'+(a.current_query?' — checking '+esc(a.current_query)+' now':'')+'… rows appear here as each token lands.':'Waiting for the first autonomous scan…'}</p>`;
  }catch(e){document.getElementById('agentnote').textContent='Agent status unavailable: '+e.message}}
 agent();setInterval(agent,60000);
 async function stream(){try{const r=await fetch('/api/stream');const a=await r.json();
@@ -1274,7 +1483,55 @@ async function stream(){try{const r=await fetch('/api/stream');const a=await r.j
    ${rows.map(e=>`<tr><td>${esc(e.channel)}</td><td>${esc(e.coin_id||e.mint||'')}</td><td>${fmt(e.price_usd,6)}</td><td>${e.change_24h_pct==null?'—':e.change_24h_pct.toFixed(2)+'%'}</td></tr>`).join('')}</table></div>`:'';
  }catch(e){document.getElementById('streamnote').textContent='Stream status unavailable: '+e.message}}
 stream();setInterval(stream,30000);
+async function discovery(){try{const r=await fetch('/api/discovery');const a=await r.json();
+ document.getElementById('discoverynote').textContent=a.megafilter&&a.megafilter.eligible?
+  'CoinGecko Megafilter screen live (Analyst+), plus GeckoTerminal trending/new Solana pools.':
+  'GeckoTerminal trending + new Solana pools (live). '+(a.megafilter?a.megafilter.requirement:'');
+ const tbl=(title,rows)=>rows&&rows.length?`<p class="note" style="margin:12px 0 4px"><b>${title}</b></p><div class="tblwrap"><table>
+  <tr><th>Pool</th><th>DEX</th><th>Reserve</th><th>Volume 24h</th></tr>
+  ${rows.map(k=>`<tr><td>${esc(k.name||'—')}</td><td>${esc(k.dex||'—')}</td><td>${fmt(k.reserve_usd,0)}</td><td>${fmt(k.volume_24h_usd,0)}</td></tr>`).join('')}</table></div>`:'';
+ document.getElementById('discoveryout').innerHTML=
+  tbl('Trending pools',a.trending)+tbl('New pools',a.new)||
+  '<p class="note">Pool discovery was not returned this run.</p>';
+ }catch(e){document.getElementById('discoverynote').textContent='Discovery unavailable: '+e.message}}
+discovery();setInterval(discovery,300000);
+['coingecko','geckoterminal'].forEach(b=>{['svg','png'].forEach(ext=>{
+ fetch('/assets/'+b+'-logo.'+ext,{method:'HEAD'}).then(r=>{if(r.ok)
+  document.querySelectorAll('img[data-brand="'+b+'"]').forEach(i=>i.src='/assets/'+b+'-logo.'+ext)}).catch(()=>{})})});
 </script></body></html>"""
+
+# Brand attribution logos (brand.coingecko.com/resources/attribution-guide):
+# "Data powered by" + CoinGecko logo hyperlinked, "On-chain data
+# powered by" + GeckoTerminal logo hyperlinked, next to the data.
+# The guide says to download the actual SVG/PNG logos from the Brand
+# Kit and not to reuse the sample images. Drop the Brand Kit files in
+# as assets/coingecko-logo.svg (or .png) and
+# assets/geckoterminal-logo.svg (or .png) next to app.py and they are
+# served and used automatically; until then the official site favicon
+# (the brand symbol) is used, linked the same way. Only these four
+# whitelisted filenames are ever served from disk.
+LOGO_ASSETS = {"coingecko-logo.svg": "image/svg+xml",
+               "coingecko-logo.png": "image/png",
+               "geckoterminal-logo.svg": "image/svg+xml",
+               "geckoterminal-logo.png": "image/png"}
+_ASSET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+
+def logo_asset(name):
+    """(bytes, content_type) for a whitelisted brand logo, else None."""
+    if name not in LOGO_ASSETS:
+        return None
+    try:
+        with open(os.path.join(_ASSET_DIR, name), "rb") as fh:
+            return fh.read(), LOGO_ASSETS[name]
+    except OSError:
+        return None
+
+def logo_src(brand):
+    """Brand Kit file if present, else the official favicon symbol."""
+    for ext in ("svg", "png"):
+        if logo_asset(f"{brand}-logo.{ext}"):
+            return f"/assets/{brand}-logo.{ext}"
+    return f"https://www.{brand}.com/favicon.ico"
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -1285,6 +1542,15 @@ class H(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
+    def do_HEAD(self):  # brand-logo probe from the page
+        if self.path.startswith("/assets/"):
+            asset = logo_asset(self.path[len("/assets/"):])
+            if asset:
+                self.send_response(200)
+                self.send_header("Content-Type", asset[1])
+                self.send_header("Content-Length", str(len(asset[0])))
+                self.end_headers(); return
+        self.send_response(404); self.end_headers()
     def do_GET(self):
         if self.path == "/healthz":
             return self._send(200, json.dumps({"ok": True}), "application/json")
@@ -1292,6 +1558,14 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(ws_status()), "application/json")
         if self.path == "/api/agent":
             return self._send(200, json.dumps(agent_status()), "application/json")
+        if self.path == "/api/discovery":
+            return self._send(200, json.dumps(discovery()), "application/json")
+        if self.path.startswith("/assets/"):
+            asset = logo_asset(self.path[len("/assets/"):])
+            if asset:
+                return self._send(200, asset[0], asset[1])
+            return self._send(404, json.dumps({"error": "no such asset"}),
+                              "application/json")
         if self.path.startswith("/api/"):
             try:
                 return self._send(200, json.dumps(analyze(urllib.parse.unquote(self.path[5:]))),

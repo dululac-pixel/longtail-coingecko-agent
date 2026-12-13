@@ -381,3 +381,138 @@ class CoinGeckoWebSocket(unittest.TestCase):
         self.assertIn("stream", app.agent_status())
         self.assertIn("CoinGecko WebSocket stream", app.PAGE)
         self.assertIn("/api/stream", app.PAGE)
+
+
+class ScanPersistProgressive(unittest.TestCase):
+    def _result(self, verdict="WATCH"):
+        return {"coin": {"id": "bonk", "symbol": "bonk"},
+                "market": {"price_usd": 1.0, "change_24h": 2.0},
+                "verdict": verdict, "flags": [{"level": "watch", "text": "f"}],
+                "memo": "m"}
+    def setUp(self):
+        import tempfile, os
+        self.tmp = tempfile.mkdtemp()
+        self.old = app.AGENT_STATE_FILE
+        app.AGENT_STATE_FILE = os.path.join(self.tmp, "state.json")
+        with app._AGENT_LOCK:
+            app._AGENT.update({"latest": [], "alerts": [], "scans": 0,
+                               "last_scan_at": None, "next_scan_at": None,
+                               "scan_in_progress": False, "current_query": None,
+                               "restored_from_state": False})
+    def tearDown(self):
+        app.AGENT_STATE_FILE = self.old
+    def test_scan_persists_and_restores(self):
+        app.agent_scan(["BONK"], analyze_fn=lambda q: self._result())
+        import os
+        self.assertTrue(os.path.exists(app.AGENT_STATE_FILE))
+        with app._AGENT_LOCK:  # simulate restart: memory wiped
+            app._AGENT.update({"latest": [], "alerts": [], "scans": 0})
+        self.assertTrue(app.agent_restore())
+        st = app.agent_status()
+        self.assertEqual(st["scans_completed"], 1)
+        self.assertEqual(st["latest"][0]["query"], "BONK")
+        self.assertTrue(st["restored_from_state"])
+    def test_restore_missing_or_corrupt_is_clean_start(self):
+        self.assertFalse(app.agent_restore("/nonexistent/state.json"))
+        import os
+        bad = os.path.join(self.tmp, "bad.json")
+        open(bad, "w").write("{not json")
+        self.assertFalse(app.agent_restore(bad))
+    def test_progressive_publish_mid_scan(self):
+        seen = {}
+        def fn(q):
+            if q == "JUP":  # BONK row must already be visible
+                seen["latest"] = [e["query"] for e in app.agent_status()["latest"]]
+                seen["scanning"] = app.agent_status()["scan_in_progress"]
+                seen["current"] = app.agent_status()["current_query"]
+            return self._result()
+        app.agent_scan(["BONK", "JUP"], analyze_fn=fn)
+        self.assertEqual(seen["latest"], ["BONK"])
+        self.assertTrue(seen["scanning"]); self.assertEqual(seen["current"], "JUP")
+        st = app.agent_status()
+        self.assertFalse(st["scan_in_progress"]); self.assertIsNone(st["current_query"])
+        self.assertEqual([e["query"] for e in st["latest"]], ["BONK", "JUP"])
+
+
+class MegafilterDiscovery(unittest.TestCase):
+    def test_analyst_tier_gate(self):
+        self.assertFalse(app.megafilter_eligible("demo", "k"))
+        self.assertFalse(app.megafilter_eligible("basic", "k"))  # Basic not enough
+        self.assertFalse(app.megafilter_eligible("analyst", ""))
+        self.assertTrue(app.megafilter_eligible("analyst", "k"))
+        self.assertTrue(app.megafilter_eligible("pro", "k"))
+        st = app.megafilter_status()
+        self.assertIn("Analyst", st["requirement"])
+    def test_demo_screen_never_calls_api(self):
+        with patch.object(app, "cg", side_effect=AssertionError("must not call")):
+            out = app.megafilter_screen("DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263")
+        self.assertEqual(out["pools"], []); self.assertIsNone(out["match"])
+        self.assertFalse(out["status"]["eligible"])
+    def test_screen_parses_and_matches_mint(self):
+        mint = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+        payload = {"data": [
+            {"id": "solana_p1", "type": "pool", "attributes": {
+                "name": "BONK / SOL", "address": "p1",
+                "reserve_in_usd": "182114.5",
+                "volume_usd": {"h24": "50000"}, "fdv_usd": "160000000"},
+             "relationships": {
+                "base_token": {"data": {"id": "solana_" + mint, "type": "token"}},
+                "dex": {"data": {"id": "orca", "type": "dex"}}}}],
+            "included": [
+                {"id": "solana_" + mint, "type": "token",
+                 "attributes": {"address": mint, "symbol": "BONK"}},
+                {"id": "orca", "type": "dex", "attributes": {"name": "Orca"}}]}
+        seen = {}
+        def fake_cg(path, ttl=None):
+            seen["path"] = path; return payload
+        with patch.object(app, "megafilter_eligible", return_value=True), \
+             patch.object(app, "cg", side_effect=fake_cg):
+            out = app.megafilter_screen(mint)
+        self.assertIn("/onchain/pools/megafilter?page=1&networks=solana", seen["path"])
+        self.assertIn("reserve_in_usd_min=10000", seen["path"])
+        self.assertIn("sort=reserve_in_usd_desc", seen["path"])
+        self.assertEqual(out["match"]["rank_in_screen"], 1)
+        self.assertEqual(out["pools"][0]["reserve_usd"], 182114.5)
+        self.assertEqual(out["pools"][0]["dex"], "Orca")
+    def test_discovery_trending_fallback(self):
+        payload = {"data": [{"id": "solana_p9", "type": "pool", "attributes": {
+            "name": "X / SOL", "address": "p9", "reserve_in_usd": "12345",
+            "volume_usd": {"h24": "999"}}, "relationships": {}}],
+            "included": []}
+        with patch.object(app, "gt", return_value=payload):
+            out = app.discovery()
+        self.assertEqual(out["trending"][0]["name"], "X / SOL")
+        self.assertEqual(out["new"][0]["reserve_usd"], 12345.0)
+        self.assertIn("GeckoTerminal", out["source"])
+        self.assertIn("/api/discovery", app.PAGE)
+        self.assertIn("Solana pool discovery", app.PAGE)
+    def test_megafilter_in_analyze_and_page(self):
+        with patch.object(app, "cg", side_effect=[COIN, []]), \
+             patch.object(app, "solana_onchain", return_value=ONCHAIN):
+            x = app.analyze("bonk")
+        self.assertIn("megafilter", x)
+        self.assertFalse(x["megafilter"]["status"]["eligible"])
+        self.assertTrue(any("Megafilter" in s for s in x["sources"]))
+        self.assertIn("CoinGecko Megafilter pool screen", app.PAGE)
+
+
+class BrandLogoAssets(unittest.TestCase):
+    def test_whitelist_only(self):
+        self.assertIsNone(app.logo_asset("../../etc/passwd"))
+        self.assertIsNone(app.logo_asset("coingecko-logo.gif"))
+        self.assertIsNone(app.logo_asset("coingecko-logo.svg"))  # not dropped in yet
+    def test_brand_kit_file_served_when_present(self):
+        import tempfile, os
+        tmp = tempfile.mkdtemp()
+        open(os.path.join(tmp, "coingecko-logo.svg"), "w").write("<svg/>")
+        with patch.object(app, "_ASSET_DIR", tmp):
+            data, ctype = app.logo_asset("coingecko-logo.svg")
+            self.assertEqual(data, b"<svg/>"); self.assertEqual(ctype, "image/svg+xml")
+            self.assertEqual(app.logo_src("coingecko"), "/assets/coingecko-logo.svg")
+    def test_attribution_markup_per_guide(self):
+        self.assertIn("Data powered by", app.PAGE)
+        self.assertIn("On-chain data powered by", app.PAGE)
+        self.assertIn('data-brand="coingecko"', app.PAGE)
+        self.assertIn('data-brand="geckoterminal"', app.PAGE)
+        self.assertIn("/assets/'+b+'-logo.", app.PAGE)  # Brand Kit probe
+        self.assertIn("utm_source=longtail&utm_medium=referral", app.PAGE)
