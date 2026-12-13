@@ -7,7 +7,11 @@ Type a ticker (JUP), a Solana mint address, or a CoinGecko coin id. The agent pu
 Solana mint from CoinGecko platforms, then reads that mint directly from
 Solana mainnet — supply, mint/freeze authority, holder concentration —
 and writes a short memo where every figure is traceable to its source.
-Risk flags cover thin turnover, FDV dilution overhang, sharp 24h moves,
+Every verdict carries a transparent 0–100 conviction score with named
+grounded components (authority, holder concentration, DEX liquidity,
+GT Score, turnover, 30d trend; missing legs score 0 and say so — not
+a buy signal), and the autonomous agent alerts on verdict changes or
+10+ point score moves. Risk flags cover thin turnover, FDV dilution overhang, sharp 24h moves,
 live mint/freeze authority, top-holder concentration, and thin DEX
 pool liquidity versus market cap.
 
@@ -25,7 +29,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 49 tests
+python3 -m unittest -v # 53 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):
@@ -162,7 +166,9 @@ CoinGecko data is the core of the product:
   (brand.coingecko.com/resources/attribution-guide): "Data powered
   by" next to the linked CoinGecko logo, and "On-chain data powered
   by" next to the linked GeckoTerminal logo, shown close to the data
-  (Sources card and footer), with the guide's optional UTM. The guide
+  (directly under the header, Sources card and footer; logo resolved
+server-side from `assets/` when the Brand Kit file is present), with
+the guide's optional UTM. The guide
   says to download the actual SVG/PNG logos from the Brand Kit (not
   the sample images): drop them in as `assets/coingecko-logo.svg`
   and `assets/geckoterminal-logo.svg` (or `.png`) and they are served

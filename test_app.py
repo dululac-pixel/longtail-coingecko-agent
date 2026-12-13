@@ -516,3 +516,31 @@ class BrandLogoAssets(unittest.TestCase):
         self.assertIn('data-brand="geckoterminal"', app.PAGE)
         self.assertIn("/assets/'+b+'-logo.", app.PAGE)  # Brand Kit probe
         self.assertIn("utm_source=longtail&utm_medium=referral", app.PAGE)
+
+class ConvictionScore(unittest.TestCase):
+    def test_score_components_grounded(self):
+        m={"market_cap":100_000_000,"volume_24h":5_000_000}
+        sc=app.conviction_score(m, ONCHAIN, LIQ, {"chart_30d":{"drawdown_from_30d_high_pct":-20}}, MCP)
+        self.assertEqual(sum(c["max"] for c in sc["components"]),100)
+        self.assertTrue(0<=sc["score"]<=100)
+        self.assertIn("Not a buy signal", sc["note"])
+    def test_score_missing_legs_zero_honest(self):
+        sc=app.conviction_score({"market_cap":0,"volume_24h":0}, None, None, None, None)
+        self.assertEqual(sc["score"],0)
+        self.assertTrue(any("no Solana" in c["why"] for c in sc["components"]))
+    def test_analyze_has_score_and_platforms(self):
+        with patch.object(app,"cg",side_effect=[COIN,[]]), patch.object(app,"solana_onchain",return_value=ONCHAIN):
+            x=app.analyze("bonk")
+        self.assertIn("score",x); self.assertIn("Conviction score",x["memo"])
+        self.assertEqual(x["platforms"].get("solana"),COIN["platforms"]["solana"])
+    def test_render_page_resolves_logo_server_side(self):
+        html=app.render_page()
+        self.assertNotIn("__CG_LOGO__",html); self.assertNotIn("__GT_LOGO__",html)
+        self.assertIn("coingecko.com/favicon.ico",html)  # until Brand Kit drop-in
+        import tempfile,os
+        tmp=tempfile.mkdtemp(); open(os.path.join(tmp,"coingecko-logo.svg"),"w").write("<svg/>")
+        open(os.path.join(tmp,"geckoterminal-logo.svg"),"w").write("<svg/>")
+        with patch.object(app,"_ASSET_DIR",tmp):
+            html=app.render_page()
+        self.assertIn("/assets/coingecko-logo.svg",html)
+        self.assertIn("/assets/geckoterminal-logo.svg",html)

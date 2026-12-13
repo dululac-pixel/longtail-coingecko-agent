@@ -282,6 +282,42 @@ def risk_flags(m, onchain, liquidity=None, depth=None, mcp=None):
         flags.append({"level": "ok", "text": "No red flag from these checks. That is not a buy signal."})
     return flags
 
+def conviction_score(m, onchain, liquidity=None, depth=None, mcp=None, flags=None):
+    """Transparent 0-100 grounded score (not a buy signal): every point
+    is a named component from a live figure, missing legs score 0 and
+    say so. Makes the rule-based verdict auditable component by
+    component instead of a black-box label."""
+    parts=[]
+    def add(name, pts, mx, why):
+        parts.append({"component":name,"points":round(pts,1),"max":mx,"why":why})
+    if onchain:
+        add("authority", (0 if onchain["mint_authority"] else 10)+(0 if onchain["freeze_authority"] else 10), 20,
+            "mint/freeze authority revoked = 10 each")
+        t5=onchain.get("top5_share_pct")
+        add("holder concentration", 0 if t5 is None else max(0,15*(1-t5/100)), 15,
+            "top-5 share missing from RPC" if t5 is None else f"top 5 hold {t5}%")
+    else:
+        add("authority",0,20,"no Solana onchain read this run")
+        add("holder concentration",0,15,"no Solana onchain read this run")
+    mcap=m.get("market_cap") or 0
+    reserve=(liquidity or {}).get("total_reserve_usd") or 0
+    add("DEX liquidity", min(20, 20*(reserve/mcap)/0.05) if mcap and reserve else 0, 20,
+        f"reserve is {100*reserve/mcap:.2f}% of market cap (full at 5%)" if mcap and reserve else "liquidity not returned")
+    gt=(mcp or {}).get("gt_score")
+    add("GT Score (MCP)", 15*gt/100 if gt is not None else 0, 15,
+        f"GT Score {gt:.0f}/100" if gt is not None else "MCP depth not returned")
+    vol=m.get("volume_24h") or 0
+    add("turnover", min(15,15*(vol/mcap)/0.10) if mcap else 0, 15,
+        f"24h volume is {100*vol/mcap:.1f}% of market cap (full at 10%)" if mcap else "no market cap")
+    chart=((depth or {}).get("chart_30d") or {})
+    dd=chart.get("drawdown_from_30d_high_pct")
+    add("30d trend", max(0,15*(1+dd/100)) if dd is not None else 0, 15,
+        f"{dd:.1f}% from 30d high" if dd is not None else "market_chart not returned")
+    total=round(sum(x["points"] for x in parts))
+    tier="strong" if total>=70 else "moderate" if total>=45 else "weak"
+    return {"score":total,"max":100,"tier":tier,"components":parts,
+            "note":"Grounded component score from live figures only; missing legs score 0. Not a buy signal."}
+
 ALIASES = {"bonk": "bonk", "jup": "jupiter-exchange-solana", "pyth": "pyth-network",
            "wif": "dogwifcoin", "sol": "solana", "ray": "raydium", "orca": "orca"}
 MINT_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
@@ -695,6 +731,8 @@ def analyze(raw):
         except Exception as e:  # honest partial result, never fabricated
             mega_error = str(e)
     flags = risk_flags(market, onchain, liquidity, depth, mcp)
+    score = conviction_score(market, onchain, liquidity, depth, mcp, flags)
+    platforms = {k:v for k,v in (d.get("platforms") or {}).items() if v}
     verdict = ("CAUTION" if any(f["level"] == "risk" for f in flags)
                else "WATCH" if any(f["level"] == "watch" for f in flags) else "CLEAN CHECKS")
     cg_url = f"https://www.coingecko.com/en/coins/{coin_id}"
@@ -784,6 +822,7 @@ def analyze(raw):
         seg.append((f"${fmt_price(stream_latest['price_usd'])}",
                     "https://docs.coingecko.com/websocket"))
         seg.append((f" via {stream_latest['channel']}. ", None))
+    seg.append((f"Conviction score {score['score']}/100 ({score['tier']}, grounded components in the score field). ", None))
     seg.append(("Flags: " + " ".join(f["text"] for f in flags), None))
     memo = "".join(t for t, _ in seg)
     memo_html = "".join(
@@ -799,7 +838,7 @@ def analyze(raw):
         "depth": depth, "mcp": mcp, "mcp_error": mcp_error,
         "megafilter": mega, "megafilter_error": mega_error,
         "stream": {"status": ws_status(), "latest": stream_latest},
-        "flags": flags, "verdict": verdict, "memo": memo, "memo_html": memo_html,
+        "flags": flags, "verdict": verdict, "score": score, "platforms": platforms, "memo": memo, "memo_html": memo_html,
         "sources": ["CoinGecko API /coins/{id}, /coins/markets, /coins/categories/list, "
                     "/search, /coins/solana/contract/{mint}, /coins/{id}/market_chart, /coins/{id}/tickers",
                     "GeckoTerminal API /networks/solana/tokens/{mint} + /pools (DEX liquidity)",
@@ -912,7 +951,7 @@ def agent_scan(watchlist=None, analyze_fn=None):
                      "symbol": r["coin"]["symbol"].upper(),
                      "price_usd": r["market"]["price_usd"],
                      "change_24h": r["market"]["change_24h"],
-                     "verdict": r["verdict"], **decision,
+                     "verdict": r["verdict"], "score": (r.get("score") or {}).get("score"), **decision,
                      "flags": [f["text"] for f in r["flags"]],
                      "memo": r["memo"], "scanned_at": _now_iso(), "error": None}
         except Exception as e:  # honest error entry, never fabricated
@@ -935,6 +974,13 @@ def agent_scan(watchlist=None, analyze_fn=None):
                                       key=lambda e: order.get(e["query"], 99))
             _agent_persist_locked()
         old = previous.get(query)
+        if (old and old.get("score") is not None and entry.get("score") is not None
+                and abs(entry["score"]-old["score"]) >= 10
+                and old["verdict"] == entry["verdict"]):
+            alerts.append({"at": entry["scanned_at"], "query": query,
+                           "from": f"score {old['score']}", "to": f"score {entry['score']}",
+                           "action": entry["action"],
+                           "reason": "Conviction score moved 10+ points since last scan."})
         if old and old["verdict"] != entry["verdict"]:
             alerts.append({"at": entry["scanned_at"], "query": query,
                            "from": old["verdict"], "to": entry["verdict"],
@@ -1300,7 +1346,7 @@ td:first-child{text-align:left;font-weight:700}
 td .up{color:#1e7a00;font-weight:700}td .down{color:#c81e1e;font-weight:700}
 .note{color:#58667e;font-size:14px;line-height:1.6;overflow-wrap:anywhere}
 .attr{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px;color:#58667e;font-size:13px}
-.attr img{width:22px;height:22px;border-radius:50%;vertical-align:middle}
+.attr img{height:28px;width:auto;max-width:140px;vertical-align:middle;padding:2px 4px}
 .attr .wm{font-weight:800;color:#0d1421}
 .memo a{font-weight:700;text-decoration:underline;text-underline-offset:2px}
 .src{color:#58667e;font-size:13px;line-height:1.7;overflow-wrap:anywhere}
@@ -1317,6 +1363,8 @@ footer{color:#808a9d;margin-top:30px;font-size:13px;line-height:1.7;overflow-wra
 <h1>Check a Solana token before you trust it</h1>
 <p class="sub">Live CoinGecko market data plus a direct Solana onchain read — mint and freeze
 authority, supply, holder concentration. Every number traceable to its source.</p>
+<p class="attr">Data powered by <a href="https://www.coingecko.com/en/api?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="coingecko" src="__CG_LOGO__" alt="CoinGecko logo" height="28" onerror="this.style.display='none'"> <span class="wm">CoinGecko</span></a>
+· On-chain data powered by <a href="https://www.geckoterminal.com?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="geckoterminal" src="__GT_LOGO__" alt="GeckoTerminal logo" height="28" onerror="this.style.display='none'"> <span class="wm">GeckoTerminal</span></a></p>
 <div class="bar"><form class="search" id="f">
 <input id="c" value="bonk" placeholder="Ticker, mint address, or coin id — e.g. JUP" aria-label="Ticker, Solana mint address, or CoinGecko coin id" autocomplete="off" spellcheck="false">
 <button type="submit">Analyze</button></form></div>
@@ -1329,9 +1377,9 @@ authority, supply, holder concentration. Every number traceable to its source.</
 <section class="card" id="agentcard"><h2>Autonomous watch agent</h2><p class="note" id="agentnote">Loading agent status…</p><div id="agentout"></div></section>
 <section class="card" id="discoverycard"><h2>Solana pool discovery</h2><p class="note" id="discoverynote">Loading trending pools…</p><div id="discoveryout"></div></section>
 <footer><span class="attr">Data powered by
-<a href="https://www.coingecko.com/en/api?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="coingecko" src="https://www.coingecko.com/favicon.ico" alt="CoinGecko logo" width="22" height="22" onerror="this.style.display='none'"> <span class="wm">CoinGecko</span></a>
+<a href="https://www.coingecko.com/en/api?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="coingecko" src="__CG_LOGO__" alt="CoinGecko logo" height="28" onerror="this.style.display='none'"> <span class="wm">CoinGecko</span></a>
 · On-chain data powered by
-<a href="https://www.geckoterminal.com?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="geckoterminal" src="https://www.geckoterminal.com/favicon.ico" alt="GeckoTerminal logo" width="22" height="22" onerror="this.style.display='none'"> <span class="wm">GeckoTerminal</span></a></span>
+<a href="https://www.geckoterminal.com?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="geckoterminal" src="__GT_LOGO__" alt="GeckoTerminal logo" height="28" onerror="this.style.display='none'"> <span class="wm">GeckoTerminal</span></a></span>
 Onchain reads from Solana mainnet RPC · Not financial advice. A clean check is not a buy signal.</footer>
 </main><script>
 const out=document.getElementById('out'),c=document.getElementById('c');
@@ -1370,7 +1418,8 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
    <div class="stat"><dt>Sentiment (CoinGecko votes)</dt><dd>${m.sentiment_up_pct==null?'—':m.sentiment_up_pct.toFixed(0)+'% up'}${m.watchlist_users==null?'':' · '+num(m.watchlist_users)+' watchlists'}</dd></div>
   </dl>
  </section>
- <section class="card verdict ${vcls}"><div class="vtitle">Verdict — ${esc(x.verdict)}</div>
+ <section class="card verdict ${vcls}"><div class="vtitle">Verdict — ${esc(x.verdict)}${x.score?` · Conviction ${x.score.score}/100 (${esc(x.score.tier)})`:''}</div>
+  ${x.score?`<dl class="stats">${x.score.components.map(k=>`<div class="stat"><dt>${esc(k.component)}</dt><dd>${k.points} / ${k.max} · ${esc(k.why)}</dd></div>`).join('')}</dl><p class="note">${esc(x.score.note)}</p>`:''}
   <p class="memo">${x.memo_html||esc(x.memo)}</p></section>
  <section class="card"><h2>Risk flags</h2>
   ${x.flags.map(f=>`<div class="flag ${esc(f.level)}"><i></i><span>${esc(f.text)}</span></div>`).join('')}</section>
@@ -1455,8 +1504,8 @@ async function run(id){out.innerHTML='<div class="card loading">Gathering CoinGe
   :'<p class="note">No same-category comparables were returned by CoinGecko this run.</p>'}
  </section>
  <section class="card"><h2>Sources</h2><p class="src">${x.sources.map(esc).join('<br>')}</p>
-  <p class="attr">Data powered by <a href="https://www.coingecko.com/en/api?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="coingecko" src="https://www.coingecko.com/favicon.ico" alt="CoinGecko logo" width="22" height="22" onerror="this.style.display='none'"> <span class="wm">CoinGecko</span></a>
-  · On-chain data powered by <a href="https://www.geckoterminal.com?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="geckoterminal" src="https://www.geckoterminal.com/favicon.ico" alt="GeckoTerminal logo" width="22" height="22" onerror="this.style.display='none'"> <span class="wm">GeckoTerminal</span></a></p></section>`;
+  <p class="attr">Data powered by <a href="https://www.coingecko.com/en/api?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="coingecko" src="__CG_LOGO__" alt="CoinGecko logo" height="28" onerror="this.style.display='none'"> <span class="wm">CoinGecko</span></a>
+  · On-chain data powered by <a href="https://www.geckoterminal.com?utm_source=longtail&utm_medium=referral" target="_blank" rel="noopener"><img data-brand="geckoterminal" src="__GT_LOGO__" alt="GeckoTerminal logo" height="28" onerror="this.style.display='none'"> <span class="wm">GeckoTerminal</span></a></p></section>`;
  }catch(e){out.innerHTML=`<div class="card err">Could not analyze “${esc(id)}”: ${esc(e.message)} Try a ticker like <b>JUP</b>, a Solana mint address, or a coin id like <b>bonk</b>.</div>`}}
 document.getElementById('f').onsubmit=e=>{e.preventDefault();run(c.value.trim())};
 document.querySelectorAll('.chips button').forEach(b=>b.onclick=()=>{c.value=b.dataset.c;run(b.dataset.c)});
@@ -1465,9 +1514,9 @@ async function agent(){try{const r=await fetch('/api/agent');const a=await r.jso
  document.getElementById('agentnote').textContent=
   `Scans ${a.watchlist.join(', ')} every ${Math.round(a.interval_seconds/60)} min without human input · scans completed: ${a.scans_completed} · last: ${a.last_scan_at||'pending'} · next: ${a.next_scan_at||'—'}${a.scan_in_progress?' · scanning now'+(a.current_query?' ('+a.current_query+')':'')+' — rows update as each token lands':''}${a.restored_from_state?' · restored last scan from persisted state':''} · ${a.policy}`;
  document.getElementById('agentout').innerHTML=a.latest.length?
-  `<div class="tblwrap"><table><tr><th>Token</th><th>Price</th><th>24h</th><th>Verdict</th><th>Agent decision</th></tr>
+  `<div class="tblwrap"><table><tr><th>Token</th><th>Price</th><th>24h</th><th>Verdict</th><th>Score</th><th>Agent decision</th></tr>
    ${a.latest.map(e=>`<tr><td>${esc(e.symbol)}</td><td>${fmt(e.price_usd,6)}</td>
-   <td>${e.change_24h==null?'—':e.change_24h.toFixed(2)+'%'}</td><td>${esc(e.verdict)}</td>
+   <td>${e.change_24h==null?'—':e.change_24h.toFixed(2)+'%'}</td><td>${esc(e.verdict)}</td><td>${e.score==null?'—':e.score+'/100'}</td>
    <td>${esc(e.action)}</td></tr>`).join('')}</table></div>`+
    (a.alerts.length?`<p class="note" style="margin:12px 0 0">Alerts: ${a.alerts.slice(0,5).map(x=>esc(x.query)+' '+esc(x.from||'—')+' → '+esc(x.to)).join(' · ')}</p>`:'')
   :`<p class="note">${a.scan_in_progress?'First autonomous scan is running'+(a.current_query?' — checking '+esc(a.current_query)+' now':'')+'… rows appear here as each token lands.':'Waiting for the first autonomous scan…'}</p>`;
@@ -1533,6 +1582,13 @@ def logo_src(brand):
             return f"/assets/{brand}-logo.{ext}"
     return f"https://www.{brand}.com/favicon.ico"
 
+def render_page():
+    """PAGE with attribution logos resolved server-side: Brand Kit
+    SVG/PNG from assets/ the moment it is dropped in, else the
+    official favicon brand symbol. No JS probe flash."""
+    return (PAGE.replace("__CG_LOGO__", logo_src("coingecko"))
+                .replace("__GT_LOGO__", logo_src("geckoterminal")))
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def _send(self, code, body, ctype):
@@ -1572,7 +1628,7 @@ class H(BaseHTTPRequestHandler):
                                   "application/json")
             except Exception as e:
                 return self._send(502, json.dumps({"error": str(e)}), "application/json")
-        return self._send(200, PAGE, "text/html; charset=utf-8")
+        return self._send(200, render_page(), "text/html; charset=utf-8")
 
 if __name__ == "__main__":
     if "--agent-once" in sys.argv:  # one autonomous pass, JSON to stdout
