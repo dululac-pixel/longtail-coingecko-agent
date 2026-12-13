@@ -59,6 +59,7 @@ class T(unittest.TestCase):
 class CacheRetry(unittest.TestCase):
     def setUp(self):
         app._CACHE.clear(); app._last_cg_call[0]=0; app._cg_cooldown_until[0]=0
+        app._cg_bucket_reset(); app._cg_set_background(False)
     def _resp(self, data):
         import io, json as j
         class R(io.BytesIO):
@@ -116,6 +117,29 @@ class CacheRetry(unittest.TestCase):
                 app.cg("/twice")
         self.assertEqual(o.call_count, 2)  # one retry max, 429s count
         self.assertGreater(app.cg_cooldown_remaining(), 30)
+    def test_stale_while_revalidate_serves_instantly(self):
+        # Recently-expired entry: served at once, refreshed behind
+        # the scenes — a chip click must not re-pay 13s pacing.
+        import time
+        app._CACHE["/swr"] = (time.time() - 700, {"old": True})  # ttl 600
+        with patch.object(app, "_cg_swr_refresh") as refresh, \
+             patch.object(app, "_open") as o:
+            self.assertEqual(app.cg("/swr"), {"old": True})
+        refresh.assert_called_once()
+        o.assert_not_called()  # no synchronous upstream wait
+    def test_bucket_burst_then_paces(self):
+        # Cold analysis legs burst together; sustained rate stays at
+        # the plan limit (bucket empties, next token waits refill).
+        import time
+        for _ in range(4):
+            app._cg_acquire(False)
+        self.assertLess(app._cg_tokens[0], 1)  # burst capacity spent
+        capacity, refill = app._cg_bucket()
+        self.assertEqual(capacity, 4.0)
+        self.assertGreaterEqual(refill, 12)  # keyless sustained pace
+    def test_prewarm_covers_ui_chips(self):
+        for chip in ("BONK", "JUP", "PYTH", "WIF", "SOL", "PEPE", "LINK"):
+            self.assertIn(chip, app.PREWARM)
 
 
 class ResolveAndPeers(unittest.TestCase):

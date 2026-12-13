@@ -131,17 +131,86 @@ def _open(req, timeout=20):
 # therefore fine with a Demo key but bursts straight through the
 # keyless limit — that is what put JUP into ERROR on the 23:29 scan.
 # Defences, in order: per-path cache (static legs cached far longer
-# than the scan interval), serialised pacing matched to the plan,
+# than the scan interval), stale-while-revalidate (a recently-expired
+# entry is served instantly and refreshed in the background, so a
+# repeat/chip click never waits on pacing), a token bucket matched
+# to the plan (small burst for one analysis, sustained rate at the
+# plan limit; foreground visitors jump ahead of scan/prewarm),
 # ONE bounded retry only when Retry-After is short (every request,
 # including 429s, counts toward the per-minute limit, so blind
 # retries burn the budget), a global cooldown circuit-breaker after
 # a 429 (serve stale / fail fast instead of hammering), and stale
-# cache served instead of an error whenever we have one.
+# cache served instead of an error whenever we have one. The old
+# serialised 13s pacing made a cold token take 152s live (measured
+# 14 Dec: /api/RAY), because every leg queued behind the last.
 _CACHE = _register_cache('cg', {})
 _CACHE_TTL = float(os.getenv("CG_CACHE_TTL", "600"))
 _CG_LOCK = threading.Lock()
 _last_cg_call = [0.0]
 _cg_cooldown_until = [0.0]
+_cg_local = threading.local()  # background=True for scan/prewarm/SWR
+_cg_inflight = {}              # path -> Event (single-flight per path)
+_cg_refreshing = set()         # paths with a SWR refresh running
+_cg_cond = threading.Condition()
+_cg_tokens = [None]            # lazy-init to bucket capacity
+_cg_refill_at = [0.0]
+_cg_fg_waiting = [0]
+
+def _cg_is_background():
+    return bool(getattr(_cg_local, "background", False))
+
+def _cg_set_background(value):
+    _cg_local.background = bool(value)
+
+def _cg_bucket():
+    """(capacity, refill_seconds_per_token) for the current plan."""
+    interval = cg_min_interval()
+    if interval <= 0:
+        return 99.0, 0.0
+    if interval >= 10:      # keyless ~5/min: burst 4 (one cold
+        return 4.0, 20.0    # analysis), then slow 20s/token refill
+    if interval >= 1:       # demo key 100/min
+        return 6.0, interval
+    return 10.0, interval   # paid
+
+def _cg_bucket_reset():
+    with _cg_cond:
+        _cg_tokens[0] = None
+        _cg_refill_at[0] = 0.0
+        _cg_fg_waiting[0] = 0
+        _cg_cond.notify_all()
+
+def _cg_acquire(background):
+    """Take one rate-limit token. Sustained rate stays at the plan
+    limit; the burst capacity lets one cold analysis fire its first
+    legs together instead of serialising 13s apart. Foreground
+    (visitor) waiters are served before background (scan/prewarm)."""
+    capacity, refill = _cg_bucket()
+    if refill <= 0:
+        return
+    with _cg_cond:
+        if not background:
+            _cg_fg_waiting[0] += 1
+        try:
+            while True:
+                now = time.time()
+                if _cg_tokens[0] is None:
+                    _cg_tokens[0] = capacity
+                    _cg_refill_at[0] = now
+                gained = (now - _cg_refill_at[0]) / refill
+                if gained > 0:
+                    _cg_tokens[0] = min(capacity, _cg_tokens[0] + gained)
+                    _cg_refill_at[0] = now
+                if _cg_tokens[0] >= 1 and (not background
+                                           or _cg_fg_waiting[0] == 0):
+                    _cg_tokens[0] -= 1
+                    return
+                wait = refill * max(0.05, 1 - _cg_tokens[0])
+                _cg_cond.wait(timeout=min(wait, 1.0))
+        finally:
+            if not background:
+                _cg_fg_waiting[0] -= 1
+                _cg_cond.notify_all()
 
 def cg_min_interval(key=None, plan=None):
     """Seconds between CoinGecko calls, matched to the plan's limit:
@@ -170,65 +239,112 @@ def _retry_after(e):
     except (TypeError, ValueError, AttributeError):
         return None
 
+def _cg_fetch(path, hit):
+    """One upstream CoinGecko call (token bucket + one bounded 429
+    retry + cooldown breaker). Raises on failure; caller decides
+    whether stale cache covers it."""
+    cool = cg_cooldown_remaining()
+    if cool > 0:  # circuit breaker: never hammer through a 429
+        if hit:
+            return hit[1]
+        raise RuntimeError("CoinGecko is rate-limiting right now — "
+                           f"retry in about {int(cool) + 1}s "
+                           "(cooldown, no call was made).")
+    h = {"User-Agent": "LongTailAgent/1.0", "Accept": "application/json"}
+    if KEY:
+        h[CG_HEADER] = KEY
+    last = None
+    for attempt in range(2):  # at most one retry: 429s count too
+        _cg_acquire(_cg_is_background())
+        try:
+            _last_cg_call[0] = time.time()
+            with _open(urllib.request.Request(CG + path, headers=h)) as r:
+                data = json.load(r)
+            _CACHE[path] = (time.time(), data); _disk_cache_save()
+            _cg_cooldown_until[0] = 0.0
+            return data
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code != 429:
+                break
+            delay = _retry_after(e)
+            if attempt == 0 and (delay is None or delay <= 20):
+                # Short/absent Retry-After: wait the server's delay
+                # (or one pacing slot) and retry exactly once.
+                time.sleep(delay if delay is not None
+                           else cg_min_interval())
+                continue
+            # Long Retry-After or second 429: open the breaker for
+            # the server's window (at least a minute) and stop.
+            _cg_cooldown_until[0] = time.time() + min(
+                max(delay or 0, 65), 300)
+            break
+        except Exception as e:
+            last = e
+            break
+    if hit:  # stale beats an error page for the judge
+        return hit[1]
+    if isinstance(last, urllib.error.HTTPError) and last.code == 429:
+        raise RuntimeError("CoinGecko is rate-limiting right now — "
+                           "wait a minute and run it again.") from None
+    raise last
+
+def _cg_swr_refresh(path, ttl):
+    """Background refresh of a stale entry (stale-while-revalidate).
+    Low priority in the token bucket; failures keep the stale entry."""
+    def run():
+        _cg_set_background(True)
+        try:
+            if cg_cooldown_remaining() <= 0:
+                _cg_fetch(path, _CACHE.get(path))
+        except Exception:
+            pass
+        finally:
+            with _CG_LOCK:
+                _cg_refreshing.discard(path)
+    with _CG_LOCK:
+        if path in _cg_refreshing:
+            return
+        _cg_refreshing.add(path)
+    threading.Thread(target=run, daemon=True,
+                     name="longtail-swr").start()
+
 def cg(path, ttl=None):
     ttl = _CACHE_TTL if ttl is None else ttl
     if path.startswith("/coins/categories/list"):
         ttl = max(ttl, 86400)  # category mapping is near-static
-    now = time.time()
-    hit = _CACHE.get(path)
-    if hit and now - hit[0] < ttl:
-        return hit[1]
-    with _CG_LOCK:  # single-flight: concurrent visitors share one call
+    while True:
         hit = _CACHE.get(path)
-        if hit and time.time() - hit[0] < ttl:
-            return hit[1]
-        cool = cg_cooldown_remaining()
-        if cool > 0:  # circuit breaker: never hammer through a 429
-            if hit:
+        if hit:
+            age = time.time() - hit[0]
+            if age < ttl:
                 return hit[1]
-            raise RuntimeError("CoinGecko is rate-limiting right now — "
-                               f"retry in about {int(cool) + 1}s "
-                               "(cooldown, no call was made).")
-        h = {"User-Agent": "LongTailAgent/1.0", "Accept": "application/json"}
-        if KEY:
-            h[CG_HEADER] = KEY
-        last = None
-        for attempt in range(2):  # at most one retry: 429s count too
-            wait = cg_min_interval() - (time.time() - _last_cg_call[0])
-            if wait > 0:
-                time.sleep(wait)
-            try:
-                _last_cg_call[0] = time.time()
-                with _open(urllib.request.Request(CG + path, headers=h)) as r:
-                    data = json.load(r)
-                _CACHE[path] = (time.time(), data); _disk_cache_save()
-                _cg_cooldown_until[0] = 0.0
-                return data
-            except urllib.error.HTTPError as e:
-                last = e
-                if e.code != 429:
-                    break
-                delay = _retry_after(e)
-                if attempt == 0 and (delay is None or delay <= 20):
-                    # Short/absent Retry-After: wait one pacing slot
-                    # (or the server's delay) and retry exactly once.
-                    time.sleep(delay if delay is not None
-                               else cg_min_interval())
-                    continue
-                # Long Retry-After or second 429: open the breaker for
-                # the server's window (at least a minute) and stop.
-                _cg_cooldown_until[0] = time.time() + min(
-                    max(delay or 0, 65), 300)
-                break
-            except Exception as e:
-                last = e
-                break
-        if hit:  # stale beats an error page for the judge
-            return hit[1]
-        if isinstance(last, urllib.error.HTTPError) and last.code == 429:
-            raise RuntimeError("CoinGecko is rate-limiting right now — "
-                               "wait a minute and run it again.") from None
-        raise last
+            if age < ttl * 3:
+                # Stale-while-revalidate: serve instantly, refresh
+                # behind the scenes. Repeat/chip clicks stay smooth
+                # instead of re-paying 13s pacing per leg.
+                _cg_swr_refresh(path, ttl)
+                return hit[1]
+        with _CG_LOCK:  # single-flight per path, not global
+            hit = _CACHE.get(path)
+            if hit and time.time() - hit[0] < ttl:
+                return hit[1]
+            event = _cg_inflight.get(path)
+            if event is None:
+                event = threading.Event()
+                _cg_inflight[path] = event
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            event.wait(timeout=180)
+            continue  # re-read cache (fresh, stale, or retry as leader)
+        try:
+            return _cg_fetch(path, hit)
+        finally:
+            with _CG_LOCK:
+                _cg_inflight.pop(path, None)
+            event.set()
 
 _LIQ_CACHE = _register_cache('gt', {})
 def gt(path):
@@ -761,11 +877,21 @@ def market_depth(coin_id):
     """Best-effort CoinGecko depth: each leg fails honestly on its own
     (429 on tickers never kills the chart leg or the whole analysis)."""
     out, errors = {}, {}
-    for key, fn in (("chart_30d", _chart_depth), ("tickers", _ticker_depth)):
+    _bg = _cg_is_background()
+    def _one(key, fn):
+        _cg_set_background(_bg)
         try:
-            out[key] = fn(coin_id)
+            return key, fn(coin_id), None
         except Exception as e:
-            out[key] = None; errors[key] = str(e)
+            return key, None, str(e)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        for key, value, err in ex.map(
+                lambda kv: _one(*kv),
+                (("chart_30d", _chart_depth), ("tickers", _ticker_depth))):
+            out[key] = value
+            if err:
+                errors[key] = err
     out["errors"] = errors
     return out
 
@@ -1271,40 +1397,50 @@ def analyze(raw):
     platforms_all = d.get("platforms") or {}
     platform, network, mint = pick_chain(platforms_all)
     solana_mint = platforms_all.get("solana") or ""
-    onchain, onchain_error = None, None
-    if network == "solana" and mint:
-        try:
-            onchain = solana_onchain(mint)
-        except Exception as e:  # honest partial result, never fabricated
-            onchain_error = str(e)
     cats = d.get("categories") or []
     unlisted = bool(d.get("_unlisted"))
-    comparables, comparables_category = ([], "") if unlisted else _comparables(coin_id, cats)
-    liquidity, liquidity_error = None, None
-    if mint:
-        try:
-            liquidity = dex_liquidity(mint, network)
-        except Exception as e:  # honest partial result, never fabricated
-            liquidity_error = str(e)
-    depth = {"chart_30d": None, "tickers": None, "errors": {}} if unlisted else market_depth(coin_id)
-    mcp, mcp_error = None, None
-    if mint:
-        try:
-            mcp = mcp_depth(mint, network)
-        except Exception as e:  # honest partial result, never fabricated
-            mcp_error = str(e)
-    mega, mega_error = None, None
-    if mint and not unlisted:
-        try:
-            mega = megafilter_screen(mint, network=network)
-        except Exception as e:  # honest partial result, never fabricated
-            mega_error = str(e)
-    external, external_error = None, None
-    if mint:
-        try:
-            external = external_security(mint, network)
-        except Exception as e:  # honest partial result, never fabricated
-            external_error = str(e)
+    # Independent legs run in parallel: serial legs (each with its
+    # own network round-trips + CoinGecko pacing) were the other
+    # half of the 152s cold load. CoinGecko legs still share the
+    # token bucket, so parallelism never bursts the rate limit.
+    # Each leg fails honestly on its own, never fabricated.
+    _bg = _cg_is_background()
+    def _leg(fn, *args, **kwargs):
+        def run():
+            _cg_set_background(_bg)
+            try:
+                return fn(*args, **kwargs), None
+            except Exception as e:
+                return None, str(e)
+        return run
+    from concurrent.futures import ThreadPoolExecutor
+    _jobs = {
+        "onchain": _leg(solana_onchain, mint)
+                   if network == "solana" and mint else None,
+        "comparables": None if unlisted else _leg(_comparables, coin_id, cats),
+        "liquidity": _leg(dex_liquidity, mint, network) if mint else None,
+        "depth": None if unlisted else _leg(market_depth, coin_id),
+        "mcp": _leg(mcp_depth, mint, network) if mint else None,
+        "mega": _leg(megafilter_screen, mint, network=network)
+                if mint and not unlisted else None,
+        "external": _leg(external_security, mint, network) if mint else None,
+    }
+    _done = {}
+    with ThreadPoolExecutor(max_workers=7) as _ex:
+        _futs = {k: _ex.submit(fn) for k, fn in _jobs.items() if fn}
+        for k, fut in _futs.items():
+            _done[k] = fut.result()
+    onchain, onchain_error = _done.get("onchain", (None, None))
+    _comp, _comp_err = _done.get("comparables", (None, None))
+    comparables, comparables_category = _comp if _comp else ([], "")
+    liquidity, liquidity_error = _done.get("liquidity", (None, None))
+    depth, _depth_err = _done.get("depth", (None, None))
+    if not depth:
+        depth = {"chart_30d": None, "tickers": None,
+                 "errors": {"depth": _depth_err} if _depth_err else {}}
+    mcp, mcp_error = _done.get("mcp", (None, None))
+    mega, mega_error = _done.get("mega", (None, None))
+    external, external_error = _done.get("external", (None, None))
     if onchain and onchain.get("top5_share_pct") is None and mcp \
             and mcp.get("top_holders"):
         shares=[h["share_pct"] for h in mcp["top_holders"][:5]
@@ -1629,6 +1765,7 @@ def agent_scan(watchlist=None, analyze_fn=None):
     than leaving it in ERROR until the next 30-minute scan."""
     real = analyze_fn is None
     analyze_fn = analyze_fn or analyze
+    _cg_set_background(True)  # scan yields CoinGecko tokens to visitors
     queries = list(watchlist or WATCHLIST)
     entries, alerts = [], []
     with _AGENT_LOCK:
@@ -1749,6 +1886,33 @@ def start_agent():
         return None
     agent_restore()  # last scan back on the panel before the first pass
     t = threading.Thread(target=_agent_loop, daemon=True, name="longtail-agent")
+    t.start()
+    return t
+
+# Trending chips shown in the UI. Prewarmed in the background so a
+# chip click hits warm cache (instant) instead of paying cold
+# CoinGecko pacing; refreshed on the scan cadence. Background
+# priority: prewarm never steals rate-limit tokens from visitors.
+PREWARM = [t.strip() for t in os.getenv(
+    "PREWARM_TOKENS", "BONK,JUP,PYTH,WIF,SOL,PEPE,LINK").split(",")
+    if t.strip()][:10]
+
+def _prewarm_loop():
+    _cg_set_background(True)
+    while True:
+        for query in PREWARM:
+            try:
+                analyze(query)
+            except Exception:
+                pass  # best-effort warm-up; visitor path stays honest
+            time.sleep(2)
+        time.sleep(max(60, WATCH_INTERVAL - 300))
+
+def start_prewarm():
+    if os.getenv("PREWARM", "1") == "0":
+        return None
+    t = threading.Thread(target=_prewarm_loop, daemon=True,
+                         name="longtail-prewarm")
     t.start()
     return t
 
@@ -2381,7 +2545,7 @@ if __name__ == "__main__":
         print(f"LongTail autonomous agent: {WATCHLIST} every {WATCH_INTERVAL}s")
         _agent_loop()
     else:
-        start_agent(); start_stream()
+        start_agent(); start_prewarm(); start_stream()
         port = int(os.getenv("PORT", "8000"))
         print(f"LongTail agent on :{port} (autonomous watch: {WATCHLIST})")
         ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()

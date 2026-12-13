@@ -35,7 +35,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 78 tests
+python3 -m unittest -v # 81 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):
@@ -59,9 +59,15 @@ token from the grounded flags (`ESCALATE` on a risk flag, `WATCH_ONLY`
 on a watch flag, `NO_RED_FLAG` otherwise; never a buy signal), records
 every scan, and raises an alert whenever a verdict changes. Scans are
 sequential, gapped between tokens, and paced through the same
-cache/cooldown path as the UI: CoinGecko pacing matches the plan
-(keyless access is IP-shared at roughly 5 calls/min, so keyless
-calls are spaced 13s; a Demo key at 100 calls/min is spaced 2s), a
+cache/cooldown path as the UI: CoinGecko calls go through a token
+bucket matched to the plan (keyless access is IP-shared at roughly
+5 calls/min, so keyless gets a burst of 4 — one cold analysis —
+then a slow refill; a Demo key at 100 calls/min refills faster),
+recently-expired cache is served instantly and refreshed in the
+background (stale-while-revalidate), analysis legs run in parallel,
+the trending chips are prewarmed in the background, and visitors
+jump ahead of scan/prewarm for rate-limit tokens, so repeat and
+chip clicks are instant instead of re-paying pacing per leg. A
 429 opens a cooldown circuit-breaker that serves stale cache or
 fails fast instead of hammering (every request, including 429s,
 counts toward the per-minute limit), and a token that still fails
