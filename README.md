@@ -35,7 +35,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 85 tests
+python3 -m unittest -v # 86 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):

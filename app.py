@@ -1258,6 +1258,8 @@ def _pool_row(item, included):
                    ((rel.get("dex") or {}).get("data") or {}).get("id"),
             "base_token_address": (base.get("attributes") or {}).get("address"),
             "base_token_symbol": (base.get("attributes") or {}).get("symbol"),
+            "base_token_coingecko_id":
+                (base.get("attributes") or {}).get("coingecko_coin_id"),
             "reserve_usd": _num(a.get("reserve_in_usd")),
             "volume_24h_usd": _num(vol.get("h24")),
             "fdv_usd": _num(a.get("fdv_usd")),
@@ -1349,8 +1351,12 @@ def _unlisted_detail(contract, network, platform):
 
 def _gt_search_unlisted(q):
     """Unknown ticker/name: GeckoTerminal pool search finds the token
-    even when CoinGecko does not list it. Exact symbol match wins,
-    then deepest reserve."""
+    even when CoinGecko does not list it. A token carrying a
+    coingecko_coin_id (the real listed coin) always beats a clone
+    with the same symbol and a faked deep reserve (measured POPCAT:
+    clone reserve $212M vs real pool $1.9M, clone cg_id null, real
+    cg_id "popcat"); a known alias must match its cg_id exactly.
+    Then exact symbol, then deepest reserve."""
     data = gt("/search/pools?query=" + urllib.parse.quote(q)
               + "&include=base_token,dex")
     included = {(i.get("type"), i.get("id")): i
@@ -1365,7 +1371,11 @@ def _gt_search_unlisted(q):
         plat = next((k for k, v in PLATFORM_NETWORKS.items() if v == net), None)
         if not plat:
             continue
-        rank = (0 if (sym or "").lower() == q.lower() else 1,
+        cg_id = row.get("base_token_coingecko_id")
+        alias = ALIASES.get(q.lower())
+        rank = (0 if alias and cg_id == alias else 1 if alias else 0,
+                0 if cg_id else 1,
+                0 if (sym or "").lower() == q.lower() else 1,
                 -(row.get("reserve_usd") or 0))
         if best is None or rank < best[0]:
             best = (rank, addr, net, plat)

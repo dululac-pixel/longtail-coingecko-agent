@@ -828,6 +828,37 @@ class FiveFixes(unittest.TestCase):
         self.assertIn("rate-limited",x["memo"])
         self.assertNotIn("not listed on CoinGecko",x["memo"])
         warm.assert_called_once()
+    def test_gt_fallback_popcat_clone_reserve_never_wins(self):
+        # Measured live: POPCAT clone pool reserve $212M (cg_id null)
+        # beat the real pool $1.9M (cg_id "popcat") on reserve rank,
+        # so the 429 fallback served the wrong token. The real
+        # listed token must win regardless of clone reserve.
+        def pool(pid, addr, reserve, cg_id):
+            return ({"id": f"solana_{pid}",
+                     "attributes": {"name": "POPCAT / SOL",
+                                    "reserve_in_usd": str(reserve),
+                                    "volume_usd": {"h24": "100"}},
+                     "relationships": {
+                         "base_token": {"data": {"type": "token",
+                                                 "id": f"solana_{addr}"}},
+                         "dex": {"data": {"type": "dex", "id": "raydium"}}}},
+                    {"type": "token", "id": f"solana_{addr}",
+                     "attributes": {"address": addr, "symbol": "POPCAT",
+                                    "coingecko_coin_id": cg_id}})
+        real, real_tok = pool("REALPOOL",
+                              "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+                              1_942_022, "popcat")
+        clone, clone_tok = pool("CLONEPOOL",
+                                "6RLhPtPZGED9sdiwCKzhug6rej2tsL69rcPh4JHKK7cY",
+                                212_797_973, None)
+        data = {"data": [clone, real], "included": [clone_tok, real_tok]}
+        with patch.object(app, "gt", return_value=data), \
+             patch.object(app, "_unlisted_detail",
+                          side_effect=lambda c, n, p: {"contract": c}) as det:
+            d = app._gt_search_unlisted("POPCAT")
+        self.assertEqual(d["contract"],
+                         "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr")
+        det.assert_called_once()
     def test_cold_429_gt_also_down_waits_and_retries_once(self):
         with patch.object(app,"_resolve_coin",
                           side_effect=[RuntimeError("CoinGecko is rate-limiting right now"),COIN]) as resolve,\
