@@ -9,6 +9,12 @@ COIN = {"id":"bonk","name":"Bonk","symbol":"bonk","categories":["Meme"],
  "price_change_percentage_24h":2.5,"price_change_percentage_7d":-4.0,
  "ath":{"usd":0.00006},"circulating_supply":1,"total_supply":1,
  "sparkline_7d":{"price":[1,2,3]}}}
+LIQ = {"total_reserve_usd":20_000_000,"dex_volume_24h_usd":1_000_000,
+ "top_pools":[{"name":"Bonk / SOL","dex":"orca","reserve_usd":5_000_000,
+ "volume_24h_usd":100_000,"url":"https://www.geckoterminal.com/solana/pools/x"}],
+ "pools_seen":3,"url":"https://www.geckoterminal.com/solana/tokens/x","source":"gt"}
+_real_dex_liquidity = app.dex_liquidity
+app.dex_liquidity = lambda mint: LIQ  # hermetic: no network in unit tests
 ONCHAIN = {"mint":"DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263","decimals":5,
  "mint_authority":None,"freeze_authority":None,"supply_ui":1000,"top_holders":[],
  "top5_share_pct":30.0,"source":"rpc","explorer":"https://solscan.io/token/x"}
@@ -126,3 +132,44 @@ class ResolveAndPeers(unittest.TestCase):
         self.assertIn(["https://rpc.magicblock.app/mainnet"], seen)
         n=len(seen); app._largest_accounts("MintX")
         self.assertEqual(len(seen),n)  # second call served from cache
+
+
+class LiquidityAttributionHeader(unittest.TestCase):
+    def test_paid_plan_header_and_host(self):
+        self.assertEqual(app.cg_auth("analyst"),
+            ("https://pro-api.coingecko.com/api/v3","x-cg-pro-api-key"))
+        self.assertEqual(app.cg_auth("pro")[1],"x-cg-pro-api-key")
+        self.assertEqual(app.cg_auth("demo"),
+            ("https://api.coingecko.com/api/v3","x-cg-demo-api-key"))
+    def test_dex_liquidity_parse_and_sort(self):
+        def fake_gt(path):
+            if path.endswith("/pools?page=1"):
+                return {"data":[
+                  {"attributes":{"name":"Bonk / USDC","address":"p1","reserve_in_usd":"10","volume_usd":{"h24":"1"}},
+                   "relationships":{"dex":{"data":{"id":"meteora"}}}},
+                  {"attributes":{"name":"Bonk / SOL","address":"p2","reserve_in_usd":"99","volume_usd":{"h24":"2"}},
+                   "relationships":{"dex":{"data":{"id":"orca"}}}}]}
+            return {"data":{"attributes":{"total_reserve_in_usd":"1234.5","volume_usd":{"h24":"56"}}}}
+        with patch.object(app,"gt",side_effect=fake_gt):
+            x=_real_dex_liquidity("MintX")
+        self.assertEqual(x["total_reserve_usd"],1234.5)
+        self.assertEqual(x["top_pools"][0]["dex"],"orca")
+        self.assertEqual(x["top_pools"][0]["reserve_usd"],99.0)
+    def test_memo_html_figure_links_and_attribution(self):
+        with patch.object(app,"cg",side_effect=[COIN,[]]), patch.object(app,"solana_onchain",return_value=ONCHAIN):
+            x=app.analyze("bonk")
+        self.assertIn('href="https://www.coingecko.com/en/coins/bonk"',x["memo_html"])
+        self.assertIn("solscan.io",x["memo_html"])
+        self.assertIn("geckoterminal.com",x["memo_html"])
+        self.assertEqual(x["attribution"],"Data powered by CoinGecko")
+        self.assertIn("DEX liquidity",x["memo"])
+    def test_page_attribution_logo(self):
+        self.assertIn("Data powered by",app.PAGE)
+        self.assertIn("CoinGecko logo",app.PAGE)
+        self.assertIn("On-chain data powered by",app.PAGE)
+        self.assertIn("GeckoTerminal logo",app.PAGE)
+    def test_thin_liquidity_flag(self):
+        flags=app.risk_flags({"market_cap":800_000_000,"volume_24h":40_000_000,
+            "fully_diluted_valuation":900_000_000,"change_24h":1.0},ONCHAIN,
+            dict(LIQ,total_reserve_usd=1_000_000))
+        self.assertTrue(any("Thin DEX liquidity" in f["text"] for f in flags))

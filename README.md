@@ -8,7 +8,8 @@ Solana mint from CoinGecko platforms, then reads that mint directly from
 Solana mainnet — supply, mint/freeze authority, holder concentration —
 and writes a short memo where every figure is traceable to its source.
 Risk flags cover thin turnover, FDV dilution overhang, sharp 24h moves,
-live mint/freeze authority, and top-holder concentration.
+live mint/freeze authority, top-holder concentration, and thin DEX
+pool liquidity versus market cap.
 
 ![LongTail agent on desktop — CoinGecko-style live price, 7d sparkline, market stats, Solana onchain checks and grounded memo](superteam-coingecko-desktop.png)
 
@@ -24,7 +25,7 @@ No dependencies — Python 3.10+ standard library only.
 ```bash
 cp .env.example .env   # optional; the app also runs keyless
 python3 app.py         # http://localhost:8000
-python3 -m unittest -v # 14 tests
+python3 -m unittest -v # 19 tests
 ```
 
 Docker / hosted (Railway, Render, Fly — binds `0.0.0.0:$PORT`):
@@ -44,9 +45,31 @@ CoinGecko data is the core of the product:
   from `platforms.solana`.
 - `GET /coins/markets?category=…` — same-category comparables shown
   next to the memo.
-- Optional `COINGECKO_API_KEY` (demo/analyst) via environment only —
-  never committed. Keyless public API works with lower limits.
-- Attribution: "Data by CoinGecko" is shown wherever data appears.
+- `GET /coins/categories/list` — real `category_id` mapping for those
+  comparables (display name "Meme" is `meme-token`, "Solana Meme" is
+  `solana-meme-coins`; slugifying names returns nothing).
+- `GET /search?query=…` — resolves an unknown ticker/name to a coin id,
+  exact-symbol match preferred, then best market-cap rank.
+- `GET /coins/solana/contract/{mint}` — resolves a pasted Solana mint
+  address directly to its CoinGecko coin.
+- GeckoTerminal (CoinGecko's onchain DEX data):
+  `GET /networks/solana/tokens/{mint}` for total pool reserve and
+  `GET /networks/solana/tokens/{mint}/pools` for the deepest DEX pools
+  (name, DEX, reserve, 24h volume) — real DEX liquidity, not a volume
+  proxy. Thin liquidity versus market cap is a risk flag.
+- Optional `COINGECKO_API_KEY` via environment only — never committed.
+  `COINGECKO_PLAN=demo` (default) uses `api.coingecko.com` with the
+  `x-cg-demo-api-key` header; paid plans (`basic`, `analyst`, `lite`,
+  `pro`, `pro+`, `enterprise`) use `pro-api.coingecko.com` with the
+  `x-cg-pro-api-key` header, per CoinGecko docs. Keyless public API
+  also works with lower limits.
+- Attribution follows the CoinGecko Brand Attribution Guide: "Data
+  powered by" next to the linked CoinGecko logo, and "On-chain data
+  powered by" next to the linked GeckoTerminal logo, shown close to
+  the data (Sources card and footer).
+- Every figure in the memo is a hyperlink to its source: price,
+  market cap and volume to the CoinGecko coin page; supply and holder
+  share to Solscan; DEX reserve to GeckoTerminal.
 
 ## How Solana is used
 
